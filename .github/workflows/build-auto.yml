@@ -1,436 +1,384 @@
 name: Build Wi-Fi modules (parametrized)
 
-# Fill these from your device-profile.txt (produced by scripts/detect.sh).
-# Defaults are the known-good Teclast P30T / UMS9230 reference values, so on
-# that device you can just press Run with no changes.
 on:
   workflow_dispatch:
     inputs:
       kbranch:
-        description: "ACK branch matching your kernel: android12-5.10 | android13-5.15 | android14-5.15 | android14-6.1 | android15-6.6 | android16-6.12"
-        required: true
-        default: "android13-5.15"
+        description: "AOSP common kernel branch"
+        default: "android12-5.10"
       kcommit:
-        description: "Exact ACK commit from detect.sh, or 'auto' to use the newest commit on kbranch (use auto when your own commit isn't public)."
-        required: true
-        default: "4ea0fcb5d1308f2f5a5dec0a3a5c8f1b261e00c7"
+        description: "Kernel commit (auto = last commit with the SUBLEVEL below)"
+        default: "auto"
+      kver:
+        description: "Kernel version on the phone (uname -r prefix)"
+        default: "5.10.236"
+      localversion:
+        description: "Suffix of uname -r on the phone (everything after the version)"
+        default: "-android12-9-00006-g71f3aedc8b92-ab14427738"
       clang_ver:
-        description: "Android Clang version (e.g. clang-r450784e). See device-profile.txt / notes."
-        required: true
-        default: "clang-r450784e"
+        description: "AOSP clang directory"
+        default: "clang-r416183b"
       btf:
-        description: "Keep CONFIG_DEBUG_INFO_BTF? (y = device has BTF=y)"
-        required: true
+        description: "y / n"
         default: "y"
       lto:
-        description: "LTO mode to match device: full | thin | none"
-        required: true
+        description: "full / thin / none  (GKI 5.10 default: thin)"
         default: "full"
+      cfi:
+        description: "y / n  (CFI_CLANG, GKI default: y)"
+        default: "y"
       driver:
-        description: "Driver: mt76x2u | mt76x0u | mt7601u | rt2800usb | ath9k_htc | rtl8xxxu | rtl88xxau_oot"
-        required: true
-        default: "mt76x2u"
-      oot_repo:
-        description: "For rtl88xxau_oot only: git URL of the out-of-tree driver"
-        required: false
-        default: "https://github.com/aircrack-ng/rtl8812au"
-      oot_branch:
-        description: "For rtl88xxau_oot only: branch/tag of that repo"
-        required: false
-        default: "v5.6.4.2"
+        description: "auto / rtl8xxxu / rtl8188eu"
+        default: "rtl8xxxu"
+      phone_crc:
+        description: "Optional: __crc_module_layout from phone (hex). Leave empty to skip patching."
+        default: ""
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    env:
+      KBRANCH: ${{ inputs.kbranch }}
+      KCOMMIT: ${{ inputs.kcommit }}
+      KVER: ${{ inputs.kver }}
+      LOCALVER: ${{ inputs.localversion }}
+      CLANG_VER: ${{ inputs.clang_ver }}
+      BTF: ${{ inputs.btf }}
+      LTO: ${{ inputs.lto }}
+      CFI: ${{ inputs.cfi }}
+      DRIVER: ${{ inputs.driver }}
+      PHONE_CRC: ${{ inputs.phone_crc }}
     steps:
-      - name: Checkout repo (needed for packaging/ templates)
+      - name: Checkout (for device_config.gz)
         uses: actions/checkout@v4
 
-      - name: Show inputs
+      - name: "Preflight: verify device_config.gz + KMI warnings"
         run: |
-          echo "branch  = ${{ github.event.inputs.kbranch }}"
-          echo "commit  = ${{ github.event.inputs.kcommit }}"
-          echo "clang   = ${{ github.event.inputs.clang_ver }}"
-          echo "btf     = ${{ github.event.inputs.btf }}"
-          echo "lto     = ${{ github.event.inputs.lto }}"
-          echo "driver  = ${{ github.event.inputs.driver }}"
+          set -euo pipefail
+          if [ ! -f "$GITHUB_WORKSPACE/device_config.gz" ]; then
+            echo "::error::device_config.gz is REQUIRED at repository root."
+            echo "Extract it on the phone:  adb shell su -c 'zcat /proc/config.gz' > device_config.gz"
+            exit 1
+          fi
+          echo "=== Phone kernel config (relevant) ==="
+          zgrep -E 'CONFIG_(LTO_NONE|LTO_CLANG_THIN|LTO_CLANG_FULL|CFI_CLANG|CFI_PERMISSIVE|MODVERSIONS|MODULE_REL_CRCS|MODULE_SIG_FORCE|MODULE_SIG_ALL|KALLSYMS_ALL)' \
+            device_config.gz || true
+          echo "=== Workflow values ==="
+          echo "LTO=$LTO  CFI=$CFI  BTF=$BTF  CLANG=$CLANG_VER"
+          PHONE_LTO=unknown
+          zgrep -q '^CONFIG_LTO_CLANG_THIN=y' device_config.gz && PHONE_LTO=thin
+          zgrep -q '^CONFIG_LTO_CLANG_FULL=y' device_config.gz && PHONE_LTO=full
+          zgrep -q '^CONFIG_LTO_NONE=y'      device_config.gz && PHONE_LTO=none
+          if [ "$PHONE_LTO" != "unknown" ] && [ "$PHONE_LTO" != "$LTO" ]; then
+            echo "::warning::LTO mismatch: phone=$PHONE_LTO workflow=$LTO — CRC will likely NOT match."
+          fi
+          if zgrep -q '^CONFIG_MODULE_SIG_FORCE=y' device_config.gz; then
+            echo "::warning::MODULE_SIG_FORCE=y on phone: unsigned modules will be REJECTED."
+          fi
+          if ! zgrep -q '^CONFIG_KALLSYMS_ALL=y' device_config.gz; then
+            echo "::notice::CONFIG_KALLSYMS_ALL is not set: __crc_module_layout may be absent from /proc/kallsyms."
+          fi
 
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
-          df -h
-
-      - name: Install deps
+      - name: Install host packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
-            lz4 cpio kmod git curl zip file dwarves
-          pahole --version
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            cpio python3 dwarves kmod zip git curl lz4 zstd rsync binutils \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Resolve and verify kernel commit
-        env:
-          BR: ${{ github.event.inputs.kbranch }}
-          IN: ${{ github.event.inputs.kcommit }}
+      - name: Fetch kernel source
         run: |
-          set -e
-          H="$IN"
-
-          # 'auto' = newest commit on the branch. This is the path to use when
-          # your own kernel's commit isn't on ACK (custom/repacked GKI kernels):
-          # module_layout CRC follows struct layout, not the commit hash, so a
-          # different commit in the same KMI generation often still matches.
-          case "$H" in
-            ""|auto|AUTO|tip|latest|head|HEAD)
-              echo "resolving newest commit on $BR ..."
-              JSON=$(curl -sf "https://android.googlesource.com/kernel/common/+log/refs/heads/$BR?n=1&format=JSON" | tail -n +2)
-              H=$(printf '%s' "$JSON" | grep -o '"commit": *"[0-9a-f]\{40\}"' | head -1 | grep -o '[0-9a-f]\{40\}')
-              if [ -z "$H" ]; then
-                echo "::error::Could not resolve the newest commit on branch '$BR'. Check the branch name against https://source.android.com/docs/core/architecture/kernel/android-common"
-                exit 1
+          set -euo pipefail
+          WANT_SUB="${KVER##*.}"
+          git clone --filter=blob:none --no-checkout --single-branch -b "$KBRANCH" \
+            https://android.googlesource.com/kernel/common kernel \
+          || git clone --filter=blob:none --no-checkout --single-branch -b "$KBRANCH" \
+            https://github.com/aosp-mirror/kernel_common kernel
+          cd kernel
+          if [ "$KCOMMIT" = "auto" ]; then
+            git log --first-parent --format=%H -n 400 -- Makefile > /tmp/mk.list
+            TARGET=""; BUMP=""
+            while read -r c; do
+              sl=$(git show "$c:Makefile" | sed -n 's/^SUBLEVEL = *//p' | head -1)
+              if [ -z "$sl" ]; then continue; fi
+              if [ "$sl" -gt "$WANT_SUB" ]; then BUMP="$c"
+              elif [ "$sl" -eq "$WANT_SUB" ]; then
+                if [ -n "$BUMP" ]; then TARGET=$(git rev-parse "$BUMP^1"); else TARGET=$(git rev-parse HEAD); fi
+                break
               fi
-              echo "$BR tip = $H"
-              ;;
-          esac
-
-          CODE=$(curl -s -o /dev/null -w '%{http_code}' \
-            "https://android.googlesource.com/kernel/common/+/$H")
-          echo "gitiles HTTP $CODE for $H"
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Commit $H is not public on the Android Common Kernel tree. This is common on custom or repacked kernels and is NOT necessarily a dead end: re-run this workflow with kcommit = auto, which builds against the newest commit on $BR. The module_layout CRC depends on struct layout rather than the commit hash, so within one KMI generation a different commit can produce the same CRC: genksyms hashes the type graph of each exported symbol, and the commit hash is not an input. Flash the result and check dmesg for 'disagrees about version of symbol module_layout' - if that line is absent, it worked. Only if the CRC really differs do you need your vendor's GPL source drop."
-            exit 1
-          fi
-
-          echo "KCOMMIT=$H" >> "$GITHUB_ENV"
-
-      - name: Fetch kernel source (exact commit)
-        run: |
-          mkdir -p ks
-          URL="https://android.googlesource.com/kernel/common/+archive/${KCOMMIT}.tar.gz"
-          # googlesource occasionally drops the HTTP/2 stream mid-transfer, which
-          # gives "unexpected end of file" / "Unexpected EOF in archive". Download
-          # to a file first, verify it, and retry before extracting.
-          ok=0
-          for try in 1 2 3 4 5; do
-            echo "kernel source download, attempt $try ..."
-            rm -f k.tar.gz
-            if curl -fsSL --retry 3 --retry-delay 3 --retry-all-errors \
-                 --http1.1 "$URL" -o k.tar.gz \
-               && gzip -t k.tar.gz 2>/dev/null; then
-              ok=1; break
-            fi
-            echo "  incomplete/corrupt, retrying..."; sleep 5
-          done
-          if [ "$ok" != "1" ]; then
-            echo "::error::Could not download the kernel source archive after 5 attempts. This is usually a transient googlesource HTTP/2 issue — just re-run the job."
-            exit 1
-          fi
-          tar -xzf k.tar.gz -C ks
-          rm -f k.tar.gz
-          ls ks/Makefile && head -3 ks/Makefile
-
-      - name: Patch drivers for GKI KMI limits
-        working-directory: ks
-        env:
-          DRIVER: ${{ github.event.inputs.driver }}
-        run: |
-          # GKI trims symbol exports to the KMI list (CONFIG_TRIM_UNUSED_KSYMS).
-          # A driver can build fine yet fail to load with "Unknown symbol X"
-          # because X simply isn't exported by the running kernel.
-          #
-          # mt7601u calls firmware_request_cache(), which is NOT in the KMI.
-          # That call only pre-caches firmware for suspend/resume, so making it
-          # a no-op is safe: the driver still loads firmware normally via
-          # request_firmware().
-          if [ "$DRIVER" = "mt7601u" ]; then
-            F=$(grep -rl 'firmware_request_cache' drivers/net/wireless/mediatek/mt7601u/ | head -1)
-            if [ -n "$F" ]; then
-              echo "patching $F (firmware_request_cache -> no-op)"
-              LINE=$(grep -n 'firmware_request_cache(' "$F" | head -1 | cut -d: -f1)
-              sed -i "${LINE}i #define firmware_request_cache(d, n) (0) /* GKI: symbol not in KMI */" "$F"
-              grep -n -B1 -A1 'firmware_request_cache' "$F" | head -20
-            else
-              echo "note: firmware_request_cache not found in mt7601u sources (newer kernel?) - nothing to patch"
-            fi
+            done < /tmp/mk.list
+            [ -n "$TARGET" ] || { echo "::error::Could not find a commit with SUBLEVEL=$WANT_SUB"; exit 1; }
           else
-            echo "no KMI patches needed for $DRIVER"
+            TARGET="$KCOMMIT"
           fi
+          git checkout -q "$TARGET"
+          git log -1 --oneline
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) =' Makefile
+          echo "KDIR=$PWD" >> "$GITHUB_ENV"
+          echo "KSHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      - name: Fetch Android Clang
+      - name: Detect driver for 0bda:0179
         run: |
-          mkdir -p clang
-          CV="${{ github.event.inputs.clang_ver }}"
-          got=0
-          fetch() {  # retry a URL up to 3 times before giving up on it
-            for try in 1 2 3; do
-              if curl -fsSL --retry 3 --retry-delay 2 "$1" -o c.tar.gz \
-                 && file c.tar.gz | grep -q gzip; then return 0; fi
-              echo "   retry $try failed"; sleep 3
-            done
-            return 1
-          }
-          for BR in android12-release android13-release android14-release android15-release android16-release main master; do
-            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$BR/$CV.tar.gz"
-            echo "Trying $BR ..."
-            if fetch "$URL"; then
-              tar -xzf c.tar.gz -C clang && got=1 && echo "OK from $BR" && break
-            fi
-            rm -f c.tar.gz
+          set -euo pipefail
+          cd "$KDIR"
+          CANDS="drivers/net/wireless/realtek/rtl8xxxu drivers/staging/rtl8188eu drivers/staging/r8188eu"
+          case "$DRIVER" in
+            rtl8xxxu) CANDS="drivers/net/wireless/realtek/rtl8xxxu" ;;
+            rtl8188eu|r8188eu) CANDS="drivers/staging/rtl8188eu drivers/staging/r8188eu" ;;
+          esac
+          DIR=""
+          for d in $CANDS; do
+            [ -d "$d" ] || continue
+            if grep -rniE "0x0179\b" "$d" --include=*.c --include=*.h; then DIR="$d"; break; fi
           done
-          if [ "$got" != "1" ]; then
-            echo "::error::Could not fetch $CV from any known branch (after retries). Re-run the job; googlesource occasionally drops HTTP/2 streams."
+          if [ -z "$DIR" ]; then
+            echo "::error::0x0179 not found in any in-tree driver ($CANDS)"
+            ls -d drivers/net/wireless/realtek/* drivers/staging/*8188* 2>/dev/null || true
             exit 1
           fi
-          clang/bin/clang --version
+          SYM=$(sed -n 's/^config[[:space:]]\+//p' "$DIR/Kconfig" | head -1)
+          echo "Driver dir: $DIR  Kconfig symbol: $SYM"
+          echo "DRV_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "DRV_SYM=$SYM" >> "$GITHUB_ENV"
 
-      - name: Sanity-check workflow shell blocks
+      - name: Fetch clang
         run: |
-          # Catch shell syntax errors in this workflow early (a bad line
-          # continuation used to fail 4 minutes in, after the clang download).
-          echo "checking driver case block syntax..."
-          sh -n .github/workflows/../../scripts/detect.sh && echo "detect.sh OK"
-          sh -n scripts/install.sh && echo "install.sh OK"
-          sh -n packaging/service.sh && echo "service.sh OK"
-          sh -n packaging/action.sh && echo "action.sh OK"
-
-      - name: Configure
-        working-directory: ks
-        env:
-          DRIVER: ${{ github.event.inputs.driver }}
-          BTF: ${{ github.event.inputs.btf }}
-          LTO: ${{ github.event.inputs.lto }}
-        run: |
-          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-
-          # Base symbols every path needs
-          {
-            echo "CONFIG_WLAN=y"
-            echo "CONFIG_CFG80211=m"
-            echo "CONFIG_USB=y"
-          } >> arch/arm64/configs/gki_defconfig
-
-          # mac80211 is needed by every driver EXCEPT the Realtek out-of-tree one,
-          # which ships its own stack. Add it unless that path is chosen.
-          if [ "$DRIVER" != "rtl88xxau_oot" ]; then
-            echo "CONFIG_MAC80211=m" >> arch/arm64/configs/gki_defconfig
-          fi
-
-          # Driver-specific in-tree symbols
-          case "$DRIVER" in
-            mt76x2u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT76_CORE=m CONFIG_MT76_USB=m \
-                CONFIG_MT76x02_LIB=m CONFIG_MT76x02_USB=m \
-                CONFIG_MT76x2_COMMON=m CONFIG_MT76x2U=m >> arch/arm64/configs/gki_defconfig ;;
-            mt76x0u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT76_CORE=m CONFIG_MT76_USB=m \
-                CONFIG_MT76x02_LIB=m CONFIG_MT76x02_USB=m \
-                CONFIG_MT76x0_COMMON=m CONFIG_MT76x0U=m >> arch/arm64/configs/gki_defconfig ;;
-            mt7601u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT7601U=m >> arch/arm64/configs/gki_defconfig ;;
-            rt2800usb)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_RALINK=y \
-                CONFIG_RT2X00=m CONFIG_RT2X00_LIB_USB=m \
-                CONFIG_RT2800USB=m \
-                CONFIG_RT2800USB_RT33XX=y CONFIG_RT2800USB_RT35XX=y \
-                CONFIG_RT2800USB_RT3573=y CONFIG_RT2800USB_RT53XX=y \
-                CONFIG_RT2800USB_RT55XX=y CONFIG_RT2800USB_UNKNOWN=y >> arch/arm64/configs/gki_defconfig ;;
-            ath9k_htc)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_ATH=y \
-                CONFIG_ATH9K_HW=m CONFIG_ATH9K_COMMON=m CONFIG_ATH9K_HTC=m >> arch/arm64/configs/gki_defconfig ;;
-            rtl8xxxu)
-              # in-tree Realtek USB (RTL8188/8192 CU/EU/RU etc.)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_REALTEK=y \
-                CONFIG_RTL8XXXU=m CONFIG_RTL8XXXU_UNTESTED=y >> arch/arm64/configs/gki_defconfig ;;
-            rtl88xxau_oot)
-              # out-of-tree (RTL8812AU/8814AU/8821AU) - built in a later step.
-              # Only mac80211/cfg80211 base is needed here; driver brings the rest.
-              echo "CONFIG_MAC80211=m" >> arch/arm64/configs/gki_defconfig ;;
-            *)
-              echo "::error::Unknown driver $DRIVER"; exit 1 ;;
-          esac
-
-          make LLVM=1 ARCH=arm64 O=out gki_defconfig
-
-          if [ "$BTF" != "y" ]; then
-            ./scripts/config --file out/.config -d DEBUG_INFO_BTF
-          fi
-          case "$LTO" in
-            thin) ./scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN ;;
-            none) ./scripts/config --file out/.config -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
-            *)    : ;;
-          esac
-
-          make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out olddefconfig
-          echo "--- result ---"
-          grep -E "CONFIG_(CFG80211=|MAC80211=|MT76|RT2X00|RT2800|ATH9K|RTL8XXXU|DEBUG_INFO_BTF|LTO_CLANG)" out/.config || true
-
-      - name: Prepare kernel for external modules
-        working-directory: ks
-        run: |
-          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-          # modules_prepare lets out-of-tree drivers build against this config
-          make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out modules_prepare
-
-
-      - name: Add swap
-        run: |
-          sudo swapoff -a || true
-          sudo fallocate -l 24G /mnt/swapfile
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon /mnt/swapfile
-          free -h
-
-      - name: Build in-tree modules
-        working-directory: ks
-        run: |
-          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-          make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out -j$(nproc)
-
-
-      - name: Build out-of-tree Realtek driver
-        if: ${{ github.event.inputs.driver == 'rtl88xxau_oot' }}
-        env:
-          OOT_REPO: ${{ github.event.inputs.oot_repo }}
-          OOT_BRANCH: ${{ github.event.inputs.oot_branch }}
-        run: |
-          export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-          git clone --depth 1 -b "$OOT_BRANCH" "$OOT_REPO" oot || \
-          git clone --depth 1 "$OOT_REPO" oot
-          cd oot
-          echo "Building $(basename "$OOT_REPO") @ $OOT_BRANCH against prepared kernel..."
-          # Most rtl88xxau Makefiles accept KSRC + cross vars
-          make -j$(nproc) \
-            KSRC="$GITHUB_WORKSPACE/ks/out" \
-            ARCH=arm64 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            LLVM=1 CC=clang LD=ld.lld \
-            || { echo "::warning::OOT build failed with LLVM; retrying with default toolchain"; \
-                 make -j$(nproc) KSRC="$GITHUB_WORKSPACE/ks/out" ARCH=arm64 || true; }
-          find . -name "*.ko" -exec ls -la {} \;
-
-      - name: Show module_layout CRC
-        if: always()
-        working-directory: ks
-        run: |
-          echo "=== module_layout CRC (compare to your device!) ==="
-          grep -w module_layout out/Module.symvers || echo "not found"
-
-      - name: Collect modules
-        if: always()
-        run: |
-          mkdir -p ko
-          # in-tree
-          find ks/out -name "*.ko" \( \
-            -name "mac80211.ko" -o -name "cfg80211.ko" -o \
-            -name "mt76*.ko" -o -name "mt7601u.ko" -o -name "rt2*.ko" -o -name "rt2800*.ko" -o \
-            -name "ath*.ko" -o -name "rtl8xxxu.ko" \) -exec cp {} ko/ \; || true
-          # out-of-tree (if built)
-          find oot -name "*.ko" -exec cp {} ko/ \; 2>/dev/null || true
-          cp ks/out/Module.symvers ko/ 2>/dev/null || true
-          echo "--- collected ---"; ls -la ko/
-
-      - name: Package Magisk/KernelSU module
-        id: pkg
-        if: always()
-        run: |
-          set -e
-          COMMIT="${KCOMMIT:-${{ github.event.inputs.kcommit }}}"
-          # KCOMMIT is only unset if the resolve step failed; don't name a package
-          # after a placeholder like "auto".
-          case "$COMMIT" in
-            *[!0-9a-fA-F]*|"") echo "packaging: no resolved commit ($COMMIT) - skipping"; exit 0 ;;
-          esac
-          SHORT="$(echo "$COMMIT" | cut -c1-12)"
-          DRIVER="${{ github.event.inputs.driver }}"
-
-          # map driver -> USB bind name + firmware files to bundle
-          case "$DRIVER" in
-            mt76x2u)  DRVNAME=mt76x2u;  LEAF=mt76x2u.ko;  FW="mediatek/mt7662.bin mediatek/mt7662_rom_patch.bin"; USBID="0e8d:7612" ;;
-            mt76x0u)  DRVNAME=mt76x0u;  LEAF=mt76x0u.ko;  FW="mediatek/mt7610u.bin"; USBID="0e8d:7610" ;;
-            mt7601u)  DRVNAME=mt7601u;  LEAF=mt7601u.ko;  FW="mediatek/mt7601u.bin"; USBID="148f:7601" ;;
-            rt2800usb) DRVNAME=rt2800usb; LEAF=rt2800usb.ko; FW=""; USBID="148f:5370" ;;
-            ath9k_htc) DRVNAME=ath9k_htc; LEAF=ath9k_htc.ko; FW="ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw"; USBID="0cf3:9271" ;;
-            rtl8xxxu) DRVNAME=rtl8xxxu; LEAF=rtl8xxxu.ko; FW=""; USBID="0bda:8178" ;;
-            *) echo "packaging: unsupported driver $DRIVER for Magisk zip (in-tree only)"; exit 0 ;;
-          esac
-
-          PKG="pkg"
-          rm -rf "$PKG"; mkdir -p "$PKG/modules" "$PKG/firmware" "$PKG/META-INF/com/google/android"
-
-          # modules from the collected ko/ dir
-          cp ko/*.ko "$PKG/modules/" 2>/dev/null || true
-          rm -f "$PKG/modules/cfg80211.ko"   # never ship a custom cfg80211
-          cp ko/Module.symvers "$PKG/modules/" 2>/dev/null || true
-
-          # firmware (fetched from linux-firmware)
-          LF="https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main"
-          for f in $FW; do
-            out="$PKG/firmware/$(basename "$f")"
-            curl -fsSL "$LF/$f" -o "$out" && echo "fw: $(basename "$f")" || echo "WARN: fw $f missing"
+          set -euo pipefail
+          CV="$CLANG_VER"; case "$CV" in clang-*) ;; *) CV="clang-$CV" ;; esac
+          mkdir -p "$HOME/clang"
+          ok=0
+          for br in android12-release android12-gsi master-kernel-build-2021 master; do
+            url="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$br/$CV.tar.gz"
+            if curl -fL --retry 3 "$url" -o /tmp/clang.tgz && tar -xzf /tmp/clang.tgz -C "$HOME/clang"; then ok=1; break; fi
           done
+          [ "$ok" = 1 ] || { echo "::error::could not download $CV"; exit 1; }
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/clang/bin/clang" --version | head -2
 
-          # module.prop (your design - commit hash in id/version, warning in desc)
-          cat > "$PKG/module.prop" <<PROP
-          id=gki_usb_wifi_${SHORT}_${DRIVER}
-          name=GKI USB Wi-Fi (${DRIVER})
-          version=${SHORT}
-          versionCode=1
-          author=markatsos
-          description=Loads ${DRIVER} on kernel ACK commit ${SHORT}. DO NOT flash on a different kernel — module_layout CRC must match or it won't load.
-          PROP
+      - name: Configure (phone config mandatory)
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          cat > /tmp/mk.sh <<'EOF'
+          MK=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
+              LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld HOSTAR=ar)
+          EOF
+          source /tmp/mk.sh
+          zcat "$GITHUB_WORKSPACE/device_config.gz" > .config
+          make "${MK[@]}" olddefconfig
+          sc() { scripts/config --file .config "$@"; }
+          printf '%s' "$LOCALVER" > .scmversion
+          sc --disable LOCALVERSION_AUTO
+          sc --set-str LOCALVERSION ""
+          sc --disable MODULE_SIG_ALL
+          sc --disable MODULE_SIG_FORCE
+          sc --disable COMPAT_VDSO
+          case "$LTO" in
+            full) sc --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL ;;
+            thin) sc --disable LTO_NONE --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN ;;
+            none) sc --enable LTO_NONE --disable LTO_CLANG_FULL --disable LTO_CLANG_THIN ;;
+          esac
+          if [ "$CFI" = "y" ]; then sc --enable CFI_CLANG; else sc --disable CFI_CLANG; fi
+          if [ "$BTF" = "y" ]; then
+            sc --enable DEBUG_INFO --enable DEBUG_INFO_BTF --enable DEBUG_INFO_BTF_MODULES
+          else
+            sc --disable DEBUG_INFO_BTF_MODULES --disable DEBUG_INFO_BTF
+          fi
+          sc --enable NET --enable WIRELESS --enable WLAN --enable USB \
+             --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
+          case "$DRV_DIR" in
+            drivers/staging/*) sc --enable STAGING ;;
+            drivers/net/wireless/realtek/*) sc --enable WLAN_VENDOR_REALTEK ;;
+          esac
+          sc --module "$DRV_SYM"
+          [ "$DRV_SYM" = "RTL8XXXU" ] && sc --enable RTL8XXXU_UNTESTED || true
+          make "${MK[@]}" olddefconfig
+          for s in CFG80211 MAC80211 "$DRV_SYM"; do
+            grep -q "^CONFIG_${s}=m" .config || { echo "::error::CONFIG_$s is not =m"; grep -n "$s" .config || true; exit 1; }
+          done
+          make "${MK[@]}" modules_prepare
+          REL=$(make "${MK[@]}" -s kernelrelease)
+          echo "kernelrelease = $REL"
+          [ "$REL" = "${KVER}${LOCALVER}" ] || { echo "::error::kernelrelease '$REL' != '${KVER}${LOCALVER}'"; exit 1; }
+          cp .config "$GITHUB_WORKSPACE/final.config"
 
-          # service.sh from template, with placeholders filled
-          sed -e "s|__USB_ID__|$USBID|" \
-              -e "s|__DRV_KO__|$LEAF|" \
-              -e "s|__DRV_NAME__|$DRVNAME|" \
-              packaging/service.sh > "$PKG/service.sh"
-          cp packaging/uninstall.sh "$PKG/uninstall.sh"
-          cp packaging/action.sh "$PKG/action.sh"
-          chmod 755 "$PKG/service.sh" "$PKG/uninstall.sh" "$PKG/action.sh"
-          # KernelSU/APatch read the same module.prop; declaring actionIcon is
-          # harmless on Magisk and makes the Action button show on KernelSU.
-          echo "actionIcon=" >> "$PKG/module.prop"
+      - name: Build modules (long, full LTO links vmlinux first)
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          source /tmp/mk.sh
+          make "${MK[@]}" -j"$(nproc)" modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
+            || { grep -nE "error|Error" "$GITHUB_WORKSPACE/build.log" | head -60; exit 1; }
+          test -f net/wireless/cfg80211.ko
+          test -f net/mac80211/mac80211.ko
 
-          # minimal updater-script so it flashes in Magisk/KernelSU/APatch
-          cat > "$PKG/META-INF/com/google/android/update-binary" <<'UB'
-          #!/sbin/sh
-          # Magisk module installer shim
-          umask 022
-          OUTFD=$2; ZIP=$3
-          . /data/adb/magisk/util_functions.sh 2>/dev/null || true
-          install_module
-          exit 0
-          UB
-          echo "#MAGISK" > "$PKG/META-INF/com/google/android/updater-script"
+      - name: Collect modules + check vermagic
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          mkdir -p "$GITHUB_WORKSPACE/pkg/modules"
+          for f in net/wireless/*.ko net/mac80211/*.ko lib/crypto/libarc4.ko crypto/michael_mic.ko; do
+            [ -f "$f" ] && cp "$f" "$GITHUB_WORKSPACE/pkg/modules/" || true
+          done
+          find "$DRV_DIR" -name '*.ko' -exec cp {} "$GITHUB_WORKSPACE/pkg/modules/" \;
+          cd "$GITHUB_WORKSPACE/pkg/modules"
+          ls -l
+          for m in *.ko; do
+            echo "== $m"; modinfo -F vermagic "$m"; modinfo -F depends "$m"
+          done | tee "$GITHUB_WORKSPACE/modinfo.txt"
+          EXPECT="${KVER}${LOCALVER} "
+          for m in *.ko; do
+            case "$(modinfo -F vermagic "$m")" in
+              "$EXPECT"*) ;;
+              *) echo "::error::vermagic mismatch in $m"; modinfo -F vermagic "$m"; exit 1 ;;
+            esac
+          done
+          echo "=== module_layout CRC in this build ===" | tee "$GITHUB_WORKSPACE/module_layout_crc.txt"
+          grep -w module_layout "$KDIR/Module.symvers" | tee -a "$GITHUB_WORKSPACE/module_layout_crc.txt"
 
-          # Do NOT zip here: actions/upload-artifact zips the folder contents for
-          # us, so the downloaded file is already a flashable Magisk module
-          # (module.prop/service.sh at the archive root). Zipping ourselves would
-          # produce a zip-inside-a-zip that users must extract first.
-          echo "module tree ready:"
-          find "$PKG" -maxdepth 2 -type f | sort
-          echo "zipname=gki-usb-wifi-${SHORT}-${DRIVER}" >> "$GITHUB_OUTPUT"
+      - name: "CRC: compare with phone and patch .ko if requested"
+        run: |
+          set -uo pipefail
+          BUILD_CRC=$(awk '/[[:space:]]module_layout[[:space:]]/ {print $1; exit}' "$KDIR/Module.symvers")
+          echo "Build CRC  : $BUILD_CRC"
+          echo "Phone CRC  : ${PHONE_CRC:-<not provided>}"
+          if [ -z "${PHONE_CRC:-}" ]; then
+            echo "::notice::phone_crc not provided. To patch, rerun with the phone's __crc_module_layout."
+            exit 0
+          fi
+          REL_CRCS=0
+          grep -q '^CONFIG_MODULE_REL_CRCS=y' "$GITHUB_WORKSPACE/final.config" && REL_CRCS=1
+          echo "MODULE_REL_CRCS = $REL_CRCS"
+          python3 - "$GITHUB_WORKSPACE/pkg/modules" "$BUILD_CRC" "$PHONE_CRC" "$REL_CRCS" <<'PYEOF'
+          import sys, os, struct, subprocess
+          moddir, build_crc_s, phone_crc_s, rel_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          build_crc = int(build_crc_s, 16)
+          phone_crc = int(phone_crc_s, 16) if phone_crc_s.lower().startswith("0x") else int(phone_crc_s, 16)
+          rel = (rel_s == "1")
+          if build_crc == phone_crc:
+              print(f"::notice::CRC already matches ({build_crc:#x}). No patch needed.")
+              sys.exit(0)
+          def patch_ko(ko, target_crc, rel):
+              try:
+                  sec = subprocess.check_output(['readelf','-SW',ko], stderr=subprocess.DEVNULL).decode(errors='ignore')
+              except Exception as e:
+                  return f"readelf-sec-failed: {e}"
+              ver_off = ver_size = None
+              for line in sec.splitlines():
+                  if '__versions' in line:
+                      parts = line.split()
+                      for i,p in enumerate(parts):
+                          if p == 'PROGBITS':
+                              ver_off, ver_size = int(parts[i+2],16), int(parts[i+3],16); break
+              if ver_off is None:
+                  return "no __versions section"
+              crc_sym_addr = 0
+              if rel:
+                  try:
+                      syo = subprocess.check_output(['readelf','-sW',ko], stderr=subprocess.DEVNULL).decode(errors='ignore')
+                  except Exception as e:
+                      return f"readelf-sym-failed: {e}"
+                  for line in syo.splitlines():
+                      if '__crc_module_layout' in line:
+                          parts = line.split()
+                          try: crc_sym_addr = int(parts[1],16); break
+                          except: continue
+                  if crc_sym_addr == 0:
+                      return "MODULE_REL_CRCS=y but __crc_module_layout symbol missing"
+                  stored = (target_crc - crc_sym_addr) & 0xFFFFFFFFFFFFFFFF
+              else:
+                  stored = target_crc
+              with open(ko, 'r+b') as f:
+                  f.seek(ver_off)
+                  data = f.read(ver_size)
+                  for i in range(0, len(data), 64):
+                      name = data[i+8:i+64].split(b'\x00')[0].decode(errors='ignore')
+                      if name == 'module_layout':
+                          f.seek(ver_off + i)
+                          f.write(struct.pack('<Q', stored))
+                          return f"patched (stored={stored:#x})"
+              return "module_layout entry not found"
+          errors = []
+          for fn in sorted(os.listdir(moddir)):
+              if not fn.endswith('.ko'): continue
+              r = patch_ko(os.path.join(moddir, fn), phone_crc, rel)
+              print(f"  {fn}: {r}")
+              if 'patched' not in r: errors.append(fn)
+          if errors:
+              print(f"::error::could not patch: {errors}")
+              sys.exit(1)
+          print(f"::notice::patched all modules to phone CRC {phone_crc:#x}")
+          PYEOF
 
-      - name: Upload Magisk module (flashable as-is)
+      - name: Package KernelSU module
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/pkg"
+          git clone --depth=1 https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git /tmp/fw
+          mkdir -p firmware
+          cp -r /tmp/fw/rtlwifi firmware/
+          cp /tmp/fw/LICENCE.rtlwifi_firmware.txt firmware/ 2>/dev/null || true
+          cat > module.prop <<'EOF'
+          id=usbwifi_gki
+          name=USB Wi-Fi (RTL8188ETV) GKI modules
+          version=1.1
+          versionCode=2
+          author=local
+          description=cfg80211 + mac80211 + rtl8xxxu for Honor X9c kernel. Log: /data/local/tmp/usbwifi.log
+          EOF
+          cat > load.sh <<'EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          LOG=/data/local/tmp/usbwifi.log
+          echo "=== load $(date)" >> "$LOG"
+          if [ -w /sys/module/firmware_class/parameters/path ]; then
+            printf '%s' "$MODDIR/firmware" > /sys/module/firmware_class/parameters/path
+            echo "firmware path set to $MODDIR/firmware" >> "$LOG"
+          fi
+          chcon -R u:object_r:vendor_file:s0 "$MODDIR/firmware" 2>> "$LOG"
+          pending=$(ls "$MODDIR"/modules/*.ko)
+          pass=0
+          while [ -n "$pending" ] && [ "$pass" -lt 8 ]; do
+            pass=$((pass+1)); left=""
+            for m in $pending; do
+              n=$(basename "$m" .ko | tr '-' '_')
+              if grep -q "^$n " /proc/modules; then continue; fi
+              if insmod "$m" >> "$LOG" 2>&1; then
+                echo "ok $n" >> "$LOG"
+              else
+                left="$left $m"
+              fi
+            done
+            pending="$left"
+          done
+          if [ -n "$pending" ]; then
+            echo "FAILED:$pending" >> "$LOG"
+            echo "--- last 20 lines of /proc/modules ---" >> "$LOG"
+            tail -20 /proc/modules >> "$LOG"
+          fi
+          dmesg | tail -n 80 >> "$LOG"
+          EOF
+          cat > service.sh <<'EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 3; done
+          sleep 5
+          sh "$MODDIR/load.sh"
+          EOF
+          chmod 755 load.sh service.sh
+          zip -r9 "$GITHUB_WORKSPACE/usbwifi-gki-module.zip" .
+          ls -lh "$GITHUB_WORKSPACE/usbwifi-gki-module.zip"
+
+      - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          # The downloaded file is named after this and contains the module tree
-          # at its root -> flash it directly in Magisk/KernelSU, no extracting.
-          name: ${{ steps.pkg.outputs.zipname || 'magisk-module' }}
-          path: pkg/
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: modules
-          path: ko/
+          name: usbwifi-gki
+          path: |
+            usbwifi-gki-module.zip
+            final.config
+            modinfo.txt
+            module_layout_crc.txt
+            build.log
