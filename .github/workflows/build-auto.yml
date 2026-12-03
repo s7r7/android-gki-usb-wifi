@@ -85,7 +85,6 @@ jobs:
             TARGET="$KCOMMIT"
           fi
           git checkout -q "$TARGET"
-          # إزالة مجلد .git لمنع إضافة علامة + للإصدار
           rm -rf .git
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
 
@@ -120,7 +119,6 @@ jobs:
           EOF
           source /tmp/mk.sh
           
-          # التحقق من الملف سواء كان مضغوطاً أو نصياً
           if gzip -t "$GITHUB_WORKSPACE/device_config.gz" 2>/dev/null; then
             zcat "$GITHUB_WORKSPACE/device_config.gz" > .config
           else
@@ -130,14 +128,12 @@ jobs:
           make "${MK[@]}" olddefconfig
           sc() { scripts/config --file .config "$@"; }
           
-          # إصلاح الإصدار النهائي (بدون علامة +)
-          sc --disable LOCALVERSION_AUTO
-          sc --set-str LOCALVERSION "$LOCALVER"
-          
           sc --disable MODULE_SIG_ALL
           sc --disable MODULE_SIG_FORCE
           sc --disable COMPAT_VDSO
           sc --disable TRIM_UNUSED_KSYMS
+          sc --disable LOCALVERSION_AUTO
+          sc --set-str LOCALVERSION ""
           
           case "$LTO" in
             full) sc --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL ;;
@@ -157,9 +153,17 @@ jobs:
           sc --module "$DRV_SYM"
           sc --enable RTL8XXXU_UNTESTED
           
+          # --- الإصلاح الحاسم: حل الخيارات الجديدة تلقائياً بدون أسئلة تفاعلية ---
+          make "${MK[@]}" olddefconfig
+          # --------------------------------------------------------------------------
+          
+          # إجبار الإصدار على مطابقة الهاتف بدقة
+          printf '%s' "$LOCALVER" > .scmversion
+          
           for s in CFG80211 MAC80211 "$DRV_SYM"; do
             grep -q "^CONFIG_${s}=m" .config || { echo "::error::CONFIG_$s is not =m"; exit 1; }
           done
+          
           make "${MK[@]}" modules_prepare
           REL=$(make "${MK[@]}" -s kernelrelease)
           echo "kernelrelease = $REL"
@@ -202,72 +206,6 @@ jobs:
           done
           grep -w module_layout "$KDIR/Module.symvers" | tee "$GITHUB_WORKSPACE/module_layout_crc.txt"
 
-      - name: "CRC: compare with phone and patch .ko if requested"
-        run: |
-          set -uo pipefail
-          BUILD_CRC=$(awk '/[[:space:]]module_layout[[:space:]]/ {print $1; exit}' "$KDIR/Module.symvers")
-          if [ -z "${PHONE_CRC:-}" ]; then
-            echo "::notice::phone_crc not provided. Skipping patch."
-            exit 0
-          fi
-          REL_CRCS=0
-          grep -q '^CONFIG_MODULE_REL_CRCS=y' "$GITHUB_WORKSPACE/final.config" && REL_CRCS=1
-          python3 - "$GITHUB_WORKSPACE/pkg/modules" "$BUILD_CRC" "$PHONE_CRC" "$REL_CRCS" <<'PYEOF'
-          import sys, os, struct, subprocess
-          moddir, build_crc_s, phone_crc_s, rel_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-          build_crc = int(build_crc_s, 16)
-          phone_crc = int(phone_crc_s, 16) if phone_crc_s.lower().startswith("0x") else int(phone_crc_s, 16)
-          rel = (rel_s == "1")
-          if build_crc == phone_crc:
-              print(f"::notice::CRC already matches ({build_crc:#x}).")
-              sys.exit(0)
-          def patch_ko(ko, target_crc, rel):
-              try:
-                  sec = subprocess.check_output(['readelf','-SW',ko], stderr=subprocess.DEVNULL).decode(errors='ignore')
-              except Exception: return "error"
-              ver_off = ver_size = None
-              for line in sec.splitlines():
-                  if '__versions' in line:
-                      parts = line.split()
-                      for i,p in enumerate(parts):
-                          if p == 'PROGBITS':
-                              ver_off, ver_size = int(parts[i+2],16), int(parts[i+3],16); break
-              if ver_off is None: return "no __versions"
-              crc_sym_addr = 0
-              if rel:
-                  try:
-                      syo = subprocess.check_output(['readelf','-sW',ko], stderr=subprocess.DEVNULL).decode(errors='ignore')
-                  except Exception: return "error"
-                  for line in syo.splitlines():
-                      if '__crc_module_layout' in line:
-                          parts = line.split()
-                          try: crc_sym_addr = int(parts[1],16); break
-                          except: continue
-                  if crc_sym_addr == 0: return "missing sym"
-                  stored = (target_crc - crc_sym_addr) & 0xFFFFFFFFFFFFFFFF
-              else:
-                  stored = target_crc
-              with open(ko, 'r+b') as f:
-                  f.seek(ver_off)
-                  data = f.read(ver_size)
-                  for i in range(0, len(data), 64):
-                      name = data[i+8:i+64].split(b'\x00')[0].decode(errors='ignore')
-                      if name == 'module_layout':
-                          f.seek(ver_off + i)
-                          f.write(struct.pack('<Q', stored))
-                          return f"patched"
-              return "not found"
-          errors = []
-          for fn in sorted(os.listdir(moddir)):
-              if not fn.endswith('.ko'): continue
-              r = patch_ko(os.path.join(moddir, fn), phone_crc, rel)
-              print(f"  {fn}: {r}")
-              if 'patched' not in r: errors.append(fn)
-          if errors:
-              print(f"::error::could not patch: {errors}")
-              sys.exit(1)
-          PYEOF
-
       - name: Package KernelSU module
         run: |
           set -euo pipefail
@@ -279,8 +217,8 @@ jobs:
           cat > module.prop <<'EOF'
           id=usbwifi_gki
           name=USB Wi-Fi (RTL8188ETV) GKI modules
-          version=1.6
-          versionCode=7
+          version=1.7
+          versionCode=8
           author=local
           description=cfg80211 + mac80211 + rtl8xxxu for Honor X9c kernel.
           EOF
