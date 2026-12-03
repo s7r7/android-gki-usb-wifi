@@ -22,10 +22,10 @@ on:
         description: "y / n"
         default: "y"
       lto:
-        description: "full / thin / none  (GKI 5.10 default: thin)"
+        description: "full / thin / none"
         default: "full"
       cfi:
-        description: "y / n  (CFI_CLANG, GKI default: y)"
+        description: "y / n"
         default: "y"
       phone_crc:
         description: "Optional: __crc_module_layout from phone (hex). Leave empty to skip patching."
@@ -51,20 +51,6 @@ jobs:
     steps:
       - name: Checkout (for device_config.gz)
         uses: actions/checkout@v4
-
-      - name: "Preflight: verify device_config.gz + KMI warnings"
-        run: |
-          set -euo pipefail
-          if [ ! -f "$GITHUB_WORKSPACE/device_config.gz" ]; then
-            echo "::error::device_config.gz is REQUIRED at repository root."
-            exit 1
-          fi
-          echo "=== Phone kernel config (relevant) ==="
-          if gzip -t "$GITHUB_WORKSPACE/device_config.gz" 2>/dev/null; then
-            zgrep -E 'CONFIG_(LTO_NONE|LTO_CLANG_THIN|LTO_CLANG_FULL|CFI_CLANG|CFI_PERMISSIVE|MODVERSIONS|MODULE_REL_CRCS|MODULE_SIG_FORCE|MODULE_SIG_ALL|KALLSYMS_ALL|TRIM_UNUSED_KSYMS)' device_config.gz || true
-          else
-            grep -E 'CONFIG_(LTO_NONE|LTO_CLANG_THIN|LTO_CLANG_FULL|CFI_CLANG|CFI_PERMISSIVE|MODVERSIONS|MODULE_REL_CRCS|MODULE_SIG_FORCE|MODULE_SIG_ALL|KALLSYMS_ALL|TRIM_UNUSED_KSYMS)' device_config.gz || true
-          fi
 
       - name: Install host packages
         run: |
@@ -99,6 +85,7 @@ jobs:
             TARGET="$KCOMMIT"
           fi
           git checkout -q "$TARGET"
+          # إزالة مجلد .git لمنع إضافة علامة + للإصدار
           rm -rf .git
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
 
@@ -108,32 +95,19 @@ jobs:
           CV="$CLANG_VER"; case "$CV" in clang-*) ;; *) CV="clang-$CV" ;; esac
           mkdir -p "$HOME/clang"
           ok=0
-
-          # 1. Try official Google source (original and refs/heads)
           for url in \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/$CV.tar.gz" \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/$CV.tar.gz" \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CV.tar.gz"; do
-            echo "Trying: $url"
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/$CV.tar.gz"; do
             if curl -fsSL --retry 2 "$url" -o /tmp/clang.tgz; then
               tar -xzf /tmp/clang.tgz -C "$HOME/clang" && ok=1 && break
             fi
           done
-
-          # 2. Fallback to GitHub mirrors if official fails
           if [ "$ok" = 0 ]; then
-            echo "Official download failed. Trying GitHub mirrors..."
             git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_$CV /tmp/clang-mirror
             cp -r /tmp/clang-mirror/* "$HOME/clang/" && ok=1
           fi
-          if [ "$ok" = 0 ]; then
-            git clone --depth=1 https://github.com/AICP/prebuilts_clang_host_linux-x86 /tmp/clang-aicp
-            cp -r /tmp/clang-aicp/$CV/* "$HOME/clang/" && ok=1
-          fi
-          
-          [ "$ok" = 1 ] || { echo "::error::could not download $CV from any source"; exit 1; }
+          [ "$ok" = 1 ] || { echo "::error::could not download $CV"; exit 1; }
           echo "$HOME/clang/bin" >> "$GITHUB_PATH"
-          "$HOME/clang/bin/clang" --version | head -2
 
       - name: Configure (phone config mandatory)
         run: |
@@ -146,6 +120,7 @@ jobs:
           EOF
           source /tmp/mk.sh
           
+          # التحقق من الملف سواء كان مضغوطاً أو نصياً
           if gzip -t "$GITHUB_WORKSPACE/device_config.gz" 2>/dev/null; then
             zcat "$GITHUB_WORKSPACE/device_config.gz" > .config
           else
@@ -155,13 +130,10 @@ jobs:
           make "${MK[@]}" olddefconfig
           sc() { scripts/config --file .config "$@"; }
           
-          if [ -z "${LOCALVER:-}" ]; then
-            export LOCALVER="-android12-9-00006-g71f3aedc8b92-ab14427738"
-          fi
-          printf '%s' "$LOCALVER" > .scmversion
-          
+          # إصلاح الإصدار النهائي (بدون علامة +)
           sc --disable LOCALVERSION_AUTO
-          sc --set-str LOCALVERSION ""
+          sc --set-str LOCALVERSION "$LOCALVER"
+          
           sc --disable MODULE_SIG_ALL
           sc --disable MODULE_SIG_FORCE
           sc --disable COMPAT_VDSO
@@ -178,24 +150,27 @@ jobs:
           else
             sc --disable DEBUG_INFO_BTF_MODULES --disable DEBUG_INFO_BTF
           fi
+          
           sc --enable NET --enable WIRELESS --enable WLAN --enable USB \
              --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
           sc --enable WLAN_VENDOR_REALTEK
           sc --module "$DRV_SYM"
           sc --enable RTL8XXXU_UNTESTED
-          make "${MK[@]}" olddefconfig
+          
           for s in CFG80211 MAC80211 "$DRV_SYM"; do
             grep -q "^CONFIG_${s}=m" .config || { echo "::error::CONFIG_$s is not =m"; exit 1; }
           done
           make "${MK[@]}" modules_prepare
           REL=$(make "${MK[@]}" -s kernelrelease)
           echo "kernelrelease = $REL"
+          
           if [ "$REL" != "${KVER}${LOCALVER}" ]; then
-            echo "::warning::kernelrelease '$REL' != '${KVER}${LOCALVER}'"
+            echo "::error::kernelrelease '$REL' != '${KVER}${LOCALVER}'"
+            exit 1
           fi
           cp .config "$GITHUB_WORKSPACE/final.config"
 
-      - name: Build modules (long, full LTO links vmlinux first)
+      - name: Build modules
         run: |
           set -euo pipefail
           cd "$KDIR"
@@ -222,7 +197,7 @@ jobs:
           for m in *.ko; do
             case "$(modinfo -F vermagic "$m")" in
               "$EXPECT"*) ;;
-              *) echo "::warning::vermagic mismatch in $m"; modinfo -F vermagic "$m" ;;
+              *) echo "::error::vermagic mismatch in $m"; exit 1 ;;
             esac
           done
           grep -w module_layout "$KDIR/Module.symvers" | tee "$GITHUB_WORKSPACE/module_layout_crc.txt"
@@ -232,7 +207,7 @@ jobs:
           set -uo pipefail
           BUILD_CRC=$(awk '/[[:space:]]module_layout[[:space:]]/ {print $1; exit}' "$KDIR/Module.symvers")
           if [ -z "${PHONE_CRC:-}" ]; then
-            echo "::notice::phone_crc not provided."
+            echo "::notice::phone_crc not provided. Skipping patch."
             exit 0
           fi
           REL_CRCS=0
@@ -304,8 +279,8 @@ jobs:
           cat > module.prop <<'EOF'
           id=usbwifi_gki
           name=USB Wi-Fi (RTL8188ETV) GKI modules
-          version=1.5
-          versionCode=6
+          version=1.6
+          versionCode=7
           author=local
           description=cfg80211 + mac80211 + rtl8xxxu for Honor X9c kernel.
           EOF
