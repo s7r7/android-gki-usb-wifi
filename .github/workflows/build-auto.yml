@@ -99,23 +99,41 @@ jobs:
             TARGET="$KCOMMIT"
           fi
           git checkout -q "$TARGET"
-          # --- الإصلاح الجديد: حذف مجلد .git لمنع إضافة علامة + للإصدار ---
           rm -rf .git
-          # ------------------------------------------------------------------
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
 
-      - name: Fetch clang
+      - name: Fetch clang (with fallback mirrors)
         run: |
           set -euo pipefail
           CV="$CLANG_VER"; case "$CV" in clang-*) ;; *) CV="clang-$CV" ;; esac
           mkdir -p "$HOME/clang"
           ok=0
-          for br in android12-release android12-gsi master-kernel-build-2021 master; do
-            url="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$br/$CV.tar.gz"
-            if curl -fL --retry 3 "$url" -o /tmp/clang.tgz && tar -xzf /tmp/clang.tgz -C "$HOME/clang"; then ok=1; break; fi
+
+          # 1. Try official Google source (original and refs/heads)
+          for url in \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/$CV.tar.gz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/$CV.tar.gz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CV.tar.gz"; do
+            echo "Trying: $url"
+            if curl -fsSL --retry 2 "$url" -o /tmp/clang.tgz; then
+              tar -xzf /tmp/clang.tgz -C "$HOME/clang" && ok=1 && break
+            fi
           done
-          [ "$ok" = 1 ] || { echo "::error::could not download $CV"; exit 1; }
+
+          # 2. Fallback to GitHub mirrors if official fails
+          if [ "$ok" = 0 ]; then
+            echo "Official download failed. Trying GitHub mirrors..."
+            git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_$CV /tmp/clang-mirror
+            cp -r /tmp/clang-mirror/* "$HOME/clang/" && ok=1
+          fi
+          if [ "$ok" = 0 ]; then
+            git clone --depth=1 https://github.com/AICP/prebuilts_clang_host_linux-x86 /tmp/clang-aicp
+            cp -r /tmp/clang-aicp/$CV/* "$HOME/clang/" && ok=1
+          fi
+          
+          [ "$ok" = 1 ] || { echo "::error::could not download $CV from any source"; exit 1; }
           echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          "$HOME/clang/bin/clang" --version | head -2
 
       - name: Configure (phone config mandatory)
         run: |
@@ -137,12 +155,10 @@ jobs:
           make "${MK[@]}" olddefconfig
           sc() { scripts/config --file .config "$@"; }
           
-          # --- الإصلاح: التأكد من أن LOCALVER غير فارغ ---
           if [ -z "${LOCALVER:-}" ]; then
             export LOCALVER="-android12-9-00006-g71f3aedc8b92-ab14427738"
           fi
           printf '%s' "$LOCALVER" > .scmversion
-          # ----------------------------------------------
           
           sc --disable LOCALVERSION_AUTO
           sc --set-str LOCALVERSION ""
@@ -288,8 +304,8 @@ jobs:
           cat > module.prop <<'EOF'
           id=usbwifi_gki
           name=USB Wi-Fi (RTL8188ETV) GKI modules
-          version=1.4
-          versionCode=5
+          version=1.5
+          versionCode=6
           author=local
           description=cfg80211 + mac80211 + rtl8xxxu for Honor X9c kernel.
           EOF
