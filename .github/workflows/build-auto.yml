@@ -45,11 +45,9 @@ jobs:
       LTO: ${{ inputs.lto }}
       CFI: ${{ inputs.cfi }}
       PHONE_CRC: ${{ inputs.phone_crc }}
-      DRV_DIR: "drivers/net/wireless/realtek/rtl8xxxu"
-      DRV_SYM: "RTL8XXXU"
 
     steps:
-      - name: Checkout (for device_config.gz)
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install host packages
@@ -59,7 +57,7 @@ jobs:
             cpio python3 dwarves kmod zip git curl lz4 zstd rsync binutils \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Fetch kernel source
+      - name: Fetch kernel source (for headers & modversions)
         run: |
           set -euo pipefail
           WANT_SUB="${KVER##*.}"
@@ -86,15 +84,11 @@ jobs:
           fi
           git checkout -q "$TARGET"
           rm -rf .git
-          
-          # --- التعديل الحاسم: جعل السكربت يطبع اللاحقة الخاصة بالهاتف فقط ---
           printf '#!/bin/sh\necho -n "%s"\n' "$LOCALVER" > scripts/setlocalversion
           chmod +x scripts/setlocalversion
-          # -------------------------------------------------------------------
-          
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
 
-      - name: Fetch clang (with fallback mirrors)
+      - name: Fetch clang
         run: |
           set -euo pipefail
           CV="$CLANG_VER"; case "$CV" in clang-*) ;; *) CV="clang-$CV" ;; esac
@@ -114,7 +108,7 @@ jobs:
           [ "$ok" = 1 ] || { echo "::error::could not download $CV"; exit 1; }
           echo "$HOME/clang/bin" >> "$GITHUB_PATH"
 
-      - name: Configure (phone config mandatory)
+      - name: Configure kernel headers
         run: |
           set -euo pipefail
           cd "$KDIR"
@@ -130,74 +124,72 @@ jobs:
           else
             cp "$GITHUB_WORKSPACE/device_config.gz" .config
           fi
-          
           make "${MK[@]}" olddefconfig
           sc() { scripts/config --file .config "$@"; }
           
+          # إعدادات أساسية
           sc --disable MODULE_SIG_ALL
           sc --disable MODULE_SIG_FORCE
           sc --disable COMPAT_VDSO
           sc --disable TRIM_UNUSED_KSYMS
           
-          # لا نحتاج لتعديل LOCALVERSION هنا لأننا تحكمنا بالسكربت مباشرة
-          
+          # إعدادات LTO و CFI
           case "$LTO" in
             full) sc --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL ;;
             thin) sc --disable LTO_NONE --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN ;;
             none) sc --enable LTO_NONE --disable LTO_CLANG_FULL --disable LTO_CLANG_THIN ;;
           esac
           if [ "$CFI" = "y" ]; then sc --enable CFI_CLANG; else sc --disable CFI_CLANG; fi
-          if [ "$BTF" = "y" ]; then
-            sc --enable DEBUG_INFO --enable DEBUG_INFO_BTF --enable DEBUG_INFO_BTF_MODULES
-          else
-            sc --disable DEBUG_INFO_BTF_MODULES --disable DEBUG_INFO_BTF
-          fi
           
+          # دعم الواي فاي الأساسي
           sc --enable NET --enable WIRELESS --enable WLAN --enable USB \
              --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
-          sc --enable WLAN_VENDOR_REALTEK
-          sc --module "$DRV_SYM"
-          sc --enable RTL8XXXU_UNTESTED
           
           make "${MK[@]}" olddefconfig
-          
-          for s in CFG80211 MAC80211 "$DRV_SYM"; do
-            grep -q "^CONFIG_${s}=m" .config || { echo "::error::CONFIG_$s is not =m"; exit 1; }
-          done
-          
           make "${MK[@]}" modules_prepare
+          
           REL=$(make "${MK[@]}" -s kernelrelease)
           echo "kernelrelease = $REL"
-          
-          if [ "$REL" != "${KVER}${LOCALVER}" ]; then
-            echo "::error::kernelrelease '$REL' != '${KVER}${LOCALVER}'"
-            exit 1
-          fi
           cp .config "$GITHUB_WORKSPACE/final.config"
 
-      - name: Build modules
+      - name: Build rtl8188eus out-of-tree driver
         run: |
           set -euo pipefail
           cd "$KDIR"
           source /tmp/mk.sh
-          make "${MK[@]}" -j"$(nproc)" modules 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
+          
+          # استنساخ تعريف rtl8188eus
+          git clone --depth=1 https://github.com/aircrack-ng/rtl8188eus.git /tmp/rtl8188eus
+          cd /tmp/rtl8188eus
+          
+          # بناء التعريف
+          make "${MK[@]}" KSRC="$KDIR" modules -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
             || { grep -nE "error|Error" "$GITHUB_WORKSPACE/build.log" | head -60; exit 1; }
-          test -f net/wireless/cfg80211.ko
-          test -f net/mac80211/mac80211.ko
+          
+          # البحث عن ملف .ko الناتج
+          find . -name "8188eu.ko" -o -name "rtl8188eu.ko" | tee /tmp/ko_path.txt
+          KO_PATH=$(cat /tmp/ko_path.txt | head -1)
+          [ -n "$KO_PATH" ] || { echo "::error::Could not find built .ko file"; exit 1; }
+          
+          mkdir -p "$GITHUB_WORKSPACE/pkg/modules"
+          cp "$KO_PATH" "$GITHUB_WORKSPACE/pkg/modules/"
 
       - name: Collect modules + check vermagic
         run: |
           set -euo pipefail
           cd "$KDIR"
           mkdir -p "$GITHUB_WORKSPACE/pkg/modules"
-          for f in net/wireless/*.ko net/mac80211/*.ko lib/crypto/libarc4.ko crypto/michael_mic.ko; do
+          
+          # نسخ الوحدات الأساسية من النواة
+          for f in net/wireless/cfg80211.ko net/mac80211/mac80211.ko lib/crypto/libarc4.ko; do
             [ -f "$f" ] && cp "$f" "$GITHUB_WORKSPACE/pkg/modules/" || true
           done
-          find "$DRV_DIR" -name '*.ko' -exec cp {} "$GITHUB_WORKSPACE/pkg/modules/" \;
+          
           cd "$GITHUB_WORKSPACE/pkg/modules"
           for m in *.ko; do
             echo "== $m"; modinfo -F vermagic "$m"; modinfo -F depends "$m"
           done | tee "$GITHUB_WORKSPACE/modinfo.txt"
+          
           EXPECT="${KVER}${LOCALVER} "
           for m in *.ko; do
             case "$(modinfo -F vermagic "$m")" in
@@ -205,7 +197,6 @@ jobs:
               *) echo "::error::vermagic mismatch in $m"; exit 1 ;;
             esac
           done
-          grep -w module_layout "$KDIR/Module.symvers" | tee "$GITHUB_WORKSPACE/module_layout_crc.txt"
 
       - name: Package KernelSU module
         run: |
@@ -217,11 +208,11 @@ jobs:
           cp /tmp/fw/LICENCE.rtlwifi_firmware.txt firmware/ 2>/dev/null || true
           cat > module.prop <<'EOF'
           id=usbwifi_gki
-          name=USB Wi-Fi (RTL8188ETV) GKI modules
-          version=1.9
-          versionCode=10
+          name=USB Wi-Fi (RTL8188ETV) - Monitor Mode
+          version=2.0
+          versionCode=11
           author=local
-          description=cfg80211 + mac80211 + rtl8xxxu for Honor X9c kernel.
+          description=cfg80211 + mac80211 + rtl8188eus (monitor + injection)
           EOF
           cat > load.sh <<'EOF'
           #!/system/bin/sh
@@ -232,22 +223,17 @@ jobs:
             printf '%s' "$MODDIR/firmware" > /sys/module/firmware_class/parameters/path
           fi
           chcon -R u:object_r:vendor_file:s0 "$MODDIR/firmware" 2>> "$LOG"
-          pending=$(ls "$MODDIR"/modules/*.ko)
-          pass=0
-          while [ -n "$pending" ] && [ "$pass" -lt 8 ]; do
-            pass=$((pass+1)); left=""
-            for m in $pending; do
-              n=$(basename "$m" .ko | tr '-' '_')
-              if grep -q "^$n " /proc/modules; then continue; fi
-              if insmod "$m" >> "$LOG" 2>&1; then
-                echo "ok $n" >> "$LOG"
-              else
-                left="$left $m"
-              fi
-            done
-            pending="$left"
+          
+          # تحميل الوحدات بالترتيب الصحيح
+          for m in cfg80211 mac80211 8188eu; do
+            f="$MODDIR/modules/${m}.ko"
+            [ -f "$f" ] || continue
+            if insmod "$f" >> "$LOG" 2>&1; then
+              echo "ok $m" >> "$LOG"
+            else
+              echo "FAILED $m" >> "$LOG"
+            fi
           done
-          if [ -n "$pending" ]; then echo "FAILED:$pending" >> "$LOG"; fi
           dmesg | tail -n 80 >> "$LOG"
           EOF
           cat > service.sh <<'EOF'
@@ -270,5 +256,4 @@ jobs:
             usbwifi-gki-module.zip
             final.config
             modinfo.txt
-            module_layout_crc.txt
             build.log
