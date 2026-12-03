@@ -27,9 +27,6 @@ on:
       cfi:
         description: "y / n  (CFI_CLANG, GKI default: y)"
         default: "y"
-      driver:
-        description: "auto / rtl8xxxu / rtl8188eu"
-        default: "rtl8xxxu"
       phone_crc:
         description: "Optional: __crc_module_layout from phone (hex). Leave empty to skip patching."
         default: ""
@@ -47,8 +44,11 @@ jobs:
       BTF: ${{ inputs.btf }}
       LTO: ${{ inputs.lto }}
       CFI: ${{ inputs.cfi }}
-      DRIVER: ${{ inputs.driver }}
       PHONE_CRC: ${{ inputs.phone_crc }}
+      # تثبيت مسار التعريف يدوياً
+      DRV_DIR: "drivers/net/wireless/realtek/rtl8xxxu"
+      DRV_SYM: "RTL8XXXU"
+
     steps:
       - name: Checkout (for device_config.gz)
         uses: actions/checkout@v4
@@ -75,9 +75,6 @@ jobs:
           fi
           if zgrep -q '^CONFIG_MODULE_SIG_FORCE=y' device_config.gz; then
             echo "::warning::MODULE_SIG_FORCE=y on phone: unsigned modules will be REJECTED."
-          fi
-          if ! zgrep -q '^CONFIG_KALLSYMS_ALL=y' device_config.gz; then
-            echo "::notice::CONFIG_KALLSYMS_ALL is not set: __crc_module_layout may be absent from /proc/kallsyms."
           fi
 
       - name: Install host packages
@@ -117,30 +114,6 @@ jobs:
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) =' Makefile
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
           echo "KSHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-
-      - name: Detect driver for 0bda:0179
-        run: |
-          set -euo pipefail
-          cd "$KDIR"
-          CANDS="drivers/net/wireless/realtek/rtl8xxxu drivers/staging/rtl8188eu drivers/staging/r8188eu"
-          case "$DRIVER" in
-            rtl8xxxu) CANDS="drivers/net/wireless/realtek/rtl8xxxu" ;;
-            rtl8188eu|r8188eu) CANDS="drivers/staging/rtl8188eu drivers/staging/r8188eu" ;;
-          esac
-          DIR=""
-          for d in $CANDS; do
-            [ -d "$d" ] || continue
-            if grep -rniE "0x0179\b" "$d" --include=*.c --include=*.h; then DIR="$d"; break; fi
-          done
-          if [ -z "$DIR" ]; then
-            echo "::error::0x0179 not found in any in-tree driver ($CANDS)"
-            ls -d drivers/net/wireless/realtek/* drivers/staging/*8188* 2>/dev/null || true
-            exit 1
-          fi
-          SYM=$(sed -n 's/^config[[:space:]]\+//p' "$DIR/Kconfig" | head -1)
-          echo "Driver dir: $DIR  Kconfig symbol: $SYM"
-          echo "DRV_DIR=$DIR" >> "$GITHUB_ENV"
-          echo "DRV_SYM=$SYM" >> "$GITHUB_ENV"
 
       - name: Fetch clang
         run: |
@@ -188,12 +161,11 @@ jobs:
           fi
           sc --enable NET --enable WIRELESS --enable WLAN --enable USB \
              --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
-          case "$DRV_DIR" in
-            drivers/staging/*) sc --enable STAGING ;;
-            drivers/net/wireless/realtek/*) sc --enable WLAN_VENDOR_REALTEK ;;
-          esac
+          
+          sc --enable WLAN_VENDOR_REALTEK
           sc --module "$DRV_SYM"
-          [ "$DRV_SYM" = "RTL8XXXU" ] && sc --enable RTL8XXXU_UNTESTED || true
+          sc --enable RTL8XXXU_UNTESTED
+          
           make "${MK[@]}" olddefconfig
           for s in CFG80211 MAC80211 "$DRV_SYM"; do
             grep -q "^CONFIG_${s}=m" .config || { echo "::error::CONFIG_$s is not =m"; grep -n "$s" .config || true; exit 1; }
