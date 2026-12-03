@@ -87,11 +87,10 @@ jobs:
           git checkout -q "$TARGET"
           rm -rf .git
           
-          # --- الحل الجذري لمنع إضافة علامة + ---
-          echo '#!/bin/sh' > scripts/setlocalversion
-          echo 'exit 0' >> scripts/setlocalversion
+          # --- التعديل الحاسم: جعل السكربت يطبع اللاحقة الخاصة بالهاتف فقط ---
+          printf '#!/bin/sh\necho -n "%s"\n' "$LOCALVER" > scripts/setlocalversion
           chmod +x scripts/setlocalversion
-          # -----------------------------------------
+          # -------------------------------------------------------------------
           
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
 
@@ -139,8 +138,8 @@ jobs:
           sc --disable MODULE_SIG_FORCE
           sc --disable COMPAT_VDSO
           sc --disable TRIM_UNUSED_KSYMS
-          sc --disable LOCALVERSION_AUTO
-          sc --set-str LOCALVERSION "$LOCALVER"
+          
+          # لا نحتاج لتعديل LOCALVERSION هنا لأننا تحكمنا بالسكربت مباشرة
           
           case "$LTO" in
             full) sc --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL ;;
@@ -161,7 +160,6 @@ jobs:
           sc --enable RTL8XXXU_UNTESTED
           
           make "${MK[@]}" olddefconfig
-          printf '%s' "$LOCALVER" > .scmversion
           
           for s in CFG80211 MAC80211 "$DRV_SYM"; do
             grep -q "^CONFIG_${s}=m" .config || { echo "::error::CONFIG_$s is not =m"; exit 1; }
@@ -220,8 +218,8 @@ jobs:
           cat > module.prop <<'EOF'
           id=usbwifi_gki
           name=USB Wi-Fi (RTL8188ETV) GKI modules
-          version=1.8
-          versionCode=9
+          version=1.9
+          versionCode=10
           author=local
           description=cfg80211 + mac80211 + rtl8xxxu for Honor X9c kernel.
           EOF
