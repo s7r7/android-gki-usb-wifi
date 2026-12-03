@@ -86,6 +86,13 @@ jobs:
           fi
           git checkout -q "$TARGET"
           rm -rf .git
+          
+          # --- الحل الجذري لمنع إضافة علامة + ---
+          echo '#!/bin/sh' > scripts/setlocalversion
+          echo 'exit 0' >> scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+          # -----------------------------------------
+          
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
 
       - name: Fetch clang (with fallback mirrors)
@@ -133,7 +140,7 @@ jobs:
           sc --disable COMPAT_VDSO
           sc --disable TRIM_UNUSED_KSYMS
           sc --disable LOCALVERSION_AUTO
-          sc --set-str LOCALVERSION ""
+          sc --set-str LOCALVERSION "$LOCALVER"
           
           case "$LTO" in
             full) sc --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL ;;
@@ -153,11 +160,7 @@ jobs:
           sc --module "$DRV_SYM"
           sc --enable RTL8XXXU_UNTESTED
           
-          # --- الإصلاح الحاسم: حل الخيارات الجديدة تلقائياً بدون أسئلة تفاعلية ---
           make "${MK[@]}" olddefconfig
-          # --------------------------------------------------------------------------
-          
-          # إجبار الإصدار على مطابقة الهاتف بدقة
           printf '%s' "$LOCALVER" > .scmversion
           
           for s in CFG80211 MAC80211 "$DRV_SYM"; do
@@ -217,8 +220,8 @@ jobs:
           cat > module.prop <<'EOF'
           id=usbwifi_gki
           name=USB Wi-Fi (RTL8188ETV) GKI modules
-          version=1.7
-          versionCode=8
+          version=1.8
+          versionCode=9
           author=local
           description=cfg80211 + mac80211 + rtl8xxxu for Honor X9c kernel.
           EOF
