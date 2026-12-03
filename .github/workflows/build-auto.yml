@@ -277,7 +277,8 @@ jobs:
         run: |
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
           # modules_prepare lets out-of-tree drivers build against this config
-          make LLVM=1 ARCH=arm64 O=out modules_prepare
+          make LLVM=1 LLVM_IAS=1 ARCH=arm64 O=out modules_prepare
+
 
       - name: Add swap
         run: |
@@ -292,7 +293,8 @@ jobs:
         working-directory: ks
         run: |
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-          make LLVM=1 ARCH=arm64 O=out -j$(nproc)
+          make LLVM=1 LLVM_IAS=1 ARCH=arm64 O=out -j$(nproc)
+
 
       - name: Build out-of-tree Realtek driver
         if: ${{ github.event.inputs.driver == 'rtl88xxau_oot' }}
