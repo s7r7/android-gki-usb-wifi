@@ -23,11 +23,23 @@ modules declare exactly what the real kernel expects, for every symbol
 covered by the freeze list, without needing to reproduce Honor's exact
 build environment byte-for-byte.
 
+This additionally takes a plain-text CRC list (NAME 0xHEXCRC per line, '#'
+comments allowed) such as device/vendor_cfg80211_crcs.txt, for symbols that
+a GKI-module (not vmlinux core) exports and so are absent from Honor's
+abi_gki_aarch64.xml. We hit exactly this on Dec 4: the device already has
+its own /vendor_dlkm/lib/modules/cfg80211.ko loaded (used by the onboard
+"adrastea" Wi-Fi driver), so our own freshly-built mac80211.ko/8188eu.ko
+must match THAT cfg80211's exported symbol CRCs, not our own build's. That
+list was produced by extracting the real cfg80211.ko's unstripped ELF
+symbol table directly (nm cfg80211.ko | grep ' A __crc_'), which stores
+each export's CRC as the symbol's own absolute value.
+
 Usage:
-    python3 patch_modversions.py <abi_xml_dir> <module.ko> [<module.ko> ...]
+    python3 patch_modversions.py <abi_xml_dir> <module.ko> [<module.ko> ...] [--extra FILE ...]
 
 <abi_xml_dir> must contain abi_gki_aarch64.xml (as shipped under
-kernel/android/ in Honor's source tree).
+kernel/android/ in Honor's source tree). Any argument after --extra is a
+plain-text CRC list file instead of a .ko to patch.
 """
 import re
 import struct
@@ -48,6 +60,18 @@ def load_crc_table(abi_dir: Path) -> dict:
         table[name] = int(crc_hex, 16) & 0xFFFFFFFF
     print(f"[*] loaded {len(table)} symbol CRCs from {xml_path}")
     return table
+
+
+def load_extra_crc_file(path: Path, table: dict) -> None:
+    n = 0
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, crc_hex = line.split()
+        table[name] = int(crc_hex, 16) & 0xFFFFFFFF
+        n += 1
+    print(f"[*] loaded {n} extra symbol CRCs from {path} (override)")
 
 
 def find_section(data: bytes, want_name: str):
@@ -121,8 +145,18 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     abi_dir = Path(sys.argv[1])
-    kos = [Path(p) for p in sys.argv[2:]]
+    rest = sys.argv[2:]
+    kos = []
+    extras = []
+    target = kos
+    for arg in rest:
+        if arg == "--extra":
+            target = extras
+            continue
+        target.append(Path(arg))
     table = load_crc_table(abi_dir)
+    for extra in extras:
+        load_extra_crc_file(extra, table)
     total = 0
     for ko in kos:
         print(f"[*] patching {ko}")

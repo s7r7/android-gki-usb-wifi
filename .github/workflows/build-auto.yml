@@ -229,8 +229,17 @@ jobs:
           cd "$KDIR"
           mkdir -p "$GITHUB_WORKSPACE/pkg/modules"
 
-          # FIX: fail loudly instead of swallowing a missing file with `|| true`.
-          for f in net/wireless/cfg80211.ko net/mac80211/mac80211.ko lib/crypto/libarc4.ko; do
+          # FIX (Dec 4, run 3): do NOT package our own cfg80211.ko. lsmod on
+          # the real device shows cfg80211 is already loaded from
+          # /vendor_dlkm/lib/modules/cfg80211.ko (used by the onboard
+          # "adrastea" Wi-Fi driver) — that's why every insmod attempt of
+          # our own cfg80211.ko failed with "File exists". We still BUILD
+          # cfg80211.ko here (mac80211/8188eu need its headers and
+          # Module.symvers to compile against), we just stop shipping it:
+          # mac80211.ko and 8188eu.ko get their cfg80211-symbol CRCs
+          # force-matched to the real vendor cfg80211.ko in the next step
+          # instead, via device/vendor_cfg80211_crcs.txt.
+          for f in net/mac80211/mac80211.ko lib/crypto/libarc4.ko; do
             if [ -f "$f" ]; then
               cp "$f" "$GITHUB_WORKSPACE/pkg/modules/"
             else
@@ -238,8 +247,8 @@ jobs:
             fi
           done
 
-          # FIX: these two are required for the driver to load at all.
-          for req in cfg80211.ko mac80211.ko; do
+          # FIX: required for the driver to load at all.
+          for req in mac80211.ko; do
             [ -f "$GITHUB_WORKSPACE/pkg/modules/$req" ] || { echo "::error::$req missing after build — aborting"; exit 1; }
           done
 
@@ -273,12 +282,18 @@ jobs:
       # declared value, so our modules declare exactly what the real running
       # kernel exports — independent of any subtle difference between our
       # build environment and Honor's.
+      # FIX (Dec 4, run 3): also force-match the real vendor cfg80211.ko's
+      # exported-symbol CRCs (wiphy_register, cfg80211_scan_done, etc.) —
+      # these aren't vmlinux core symbols so abi_gki_aarch64.xml doesn't
+      # cover them. See device/vendor_cfg80211_crcs.txt for how that list
+      # was produced.
       - name: Patch modversion CRCs to match Honor's frozen GKI ABI
         run: |
           set -euo pipefail
           python3 "$GITHUB_WORKSPACE/scripts/patch_modversions.py" \
             "$KDIR/android" \
-            "$GITHUB_WORKSPACE"/pkg/modules/*.ko
+            "$GITHUB_WORKSPACE"/pkg/modules/*.ko \
+            --extra "$GITHUB_WORKSPACE/device/vendor_cfg80211_crcs.txt"
 
       - name: Package KernelSU module
         run: |
@@ -306,7 +321,12 @@ jobs:
           fi
           chcon -R u:object_r:vendor_file:s0 "$MODDIR/firmware" 2>> "$LOG"
 
-          for m in cfg80211 mac80211 8188eu; do
+          # FIX (Dec 4, run 3): do NOT insmod cfg80211 — the device's own
+          # /vendor_dlkm/lib/modules/cfg80211.ko is already loaded at boot
+          # (used by the onboard "adrastea" driver), so ours always failed
+          # with "File exists". mac80211.ko/8188eu.ko are now built to match
+          # that real cfg80211's symbol CRCs instead of shipping our own.
+          for m in mac80211 8188eu; do
             f="$MODDIR/modules/${m}.ko"
             [ -f "$f" ] || continue
             if insmod "$f" >> "$LOG" 2>&1; then
