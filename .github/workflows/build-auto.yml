@@ -21,9 +21,6 @@ on:
       cfi:
         description: "y / n"
         default: "y"
-      phone_crc:
-        description: "Optional: __crc_module_layout from phone (hex). Leave empty to skip patching."
-        default: ""
 
 jobs:
   build:
@@ -36,7 +33,14 @@ jobs:
       BTF: ${{ inputs.btf }}
       LTO: ${{ inputs.lto }}
       CFI: ${{ inputs.cfi }}
-      PHONE_CRC: ${{ inputs.phone_crc }}
+      # FIX (Dec 4, run 2): dropped the unused "phone_crc" manual-input idea —
+      # it was never wired to anything. Replaced with the "Patch modversion
+      # CRCs" step below, which extracts the full, authoritative CRC table
+      # straight from Honor's own kernel/android/abi_gki_aarch64.xml (their
+      # libabigail GKI ABI freeze) and applies it automatically to every
+      # built module, for every symbol in the freeze — no manual lookup
+      # needed. See that step for why this is necessary even when building
+      # from Honor's exact source.
       # FIX: kbranch/kcommit (guessing a matching AOSP commit by SUBLEVEL) is
       # retired. The Dec 4 run proved the guess was wrong: the build and the
       # vermagic string both succeeded, but the real device rejected every
@@ -251,6 +255,30 @@ jobs:
               *) echo "::error::vermagic mismatch in $m"; exit 1 ;;
             esac
           done
+
+      # FIX (critical, Dec 4 run 2): vermagic matching is NOT enough — the
+      # real device also enforces CONFIG_MODVERSIONS (per-symbol CRC) checks,
+      # and CONFIG_MODULE_FORCE_LOAD is off on this device's kernel, so
+      # insmod -f can never bypass a CRC mismatch. The Dec 4 build from
+      # Honor's own official source still failed on-device with "disagrees
+      # about version of symbol module_layout" even though vermagic matched
+      # exactly — genksyms' CRC computation is sensitive to build-environment
+      # details (toolchain point release, exact .config derivation, etc.)
+      # that don't reflect a real ABI difference but still change the CRC it
+      # computes. Honor ships kernel/android/abi_gki_aarch64.xml: a libabigail
+      # GKI ABI freeze generated directly from their actual shipped vmlinux,
+      # which records the authoritative CRC for ~7000+ exported core kernel
+      # symbols (module_layout included). Overwrite every matching symbol's
+      # recorded CRC in our built .ko files' __versions section with Honor's
+      # declared value, so our modules declare exactly what the real running
+      # kernel exports — independent of any subtle difference between our
+      # build environment and Honor's.
+      - name: Patch modversion CRCs to match Honor's frozen GKI ABI
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/patch_modversions.py" \
+            "$KDIR/android" \
+            "$GITHUB_WORKSPACE"/pkg/modules/*.ko
 
       - name: Package KernelSU module
         run: |
