@@ -3,12 +3,6 @@ name: Build Wi-Fi modules (parametrized)
 on:
   workflow_dispatch:
     inputs:
-      kbranch:
-        description: "AOSP common kernel branch"
-        default: "android12-5.10"
-      kcommit:
-        description: "Kernel commit (auto = last commit with the SUBLEVEL below)"
-        default: "auto"
       kver:
         description: "Kernel version on the phone (uname -r prefix)"
         default: "5.10.236"
@@ -36,8 +30,6 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 330
     env:
-      KBRANCH: ${{ inputs.kbranch }}
-      KCOMMIT: ${{ inputs.kcommit }}
       KVER: ${{ inputs.kver }}
       LOCALVER: ${{ inputs.localversion }}
       CLANG_VER: ${{ inputs.clang_ver }}
@@ -45,6 +37,18 @@ jobs:
       LTO: ${{ inputs.lto }}
       CFI: ${{ inputs.cfi }}
       PHONE_CRC: ${{ inputs.phone_crc }}
+      # FIX: kbranch/kcommit (guessing a matching AOSP commit by SUBLEVEL) is
+      # retired. The Dec 4 run proved the guess was wrong: the build and the
+      # vermagic string both succeeded, but the real device rejected every
+      # module at boot with "disagrees about version of symbol module_layout"
+      # — a struct-layout (modversion CRC) mismatch, meaning the AOSP commit
+      # we guessed is NOT byte-for-byte what Honor actually shipped. Honor's
+      # own GPL release (BRP-NX1/NX1M/NX3, MagicOS 10.0) is now hosted as a
+      # release asset on this repo; its kernel/Makefile confirms
+      # VERSION=5 PATCHLEVEL=10 SUBLEVEL=236, an exact match for the phone's
+      # uname -r, with none of the previous guesswork.
+      HONOR_SRC_URL: https://github.com/s7r7/android-gki-usb-wifi/releases/download/honor-kernel-source/BRP-NX1_NX1M_NX3_MagicOS10.0_Opensource.zip
+      HONOR_SRC_SHA256: 08c0ea3c34189f8b53b7532def85cbaa08c6eef6ca91617baccc0d8f6a260bcf
 
     steps:
       - name: Checkout
@@ -55,35 +59,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
             cpio python3 dwarves kmod zip git curl lz4 zstd rsync binutils \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu unzip
 
-      - name: Fetch kernel source (for headers & modversions)
+      - name: Fetch kernel source (Honor's official BRP-NX1 GPL release)
         run: |
           set -euo pipefail
-          WANT_SUB="${KVER##*.}"
-          git clone --filter=blob:none --no-checkout --single-branch -b "$KBRANCH" \
-            https://android.googlesource.com/kernel/common kernel \
-          || git clone --filter=blob:none --no-checkout --single-branch -b "$KBRANCH" \
-            https://github.com/aosp-mirror/kernel_common kernel
-          cd kernel
-          if [ "$KCOMMIT" = "auto" ]; then
-            git log --first-parent --format=%H -n 400 -- Makefile > /tmp/mk.list
-            TARGET=""; BUMP=""
-            while read -r c; do
-              sl=$(git show "$c:Makefile" | sed -n 's/^SUBLEVEL = *//p' | head -1)
-              if [ -z "$sl" ]; then continue; fi
-              if [ "$sl" -gt "$WANT_SUB" ]; then BUMP="$c"
-              elif [ "$sl" -eq "$WANT_SUB" ]; then
-                if [ -n "$BUMP" ]; then TARGET=$(git rev-parse "$BUMP^1"); else TARGET=$(git rev-parse HEAD); fi
-                break
-              fi
-            done < /tmp/mk.list
-            [ -n "$TARGET" ] || { echo "::error::Could not find a commit with SUBLEVEL=$WANT_SUB"; exit 1; }
-          else
-            TARGET="$KCOMMIT"
-          fi
-          git checkout -q "$TARGET"
-          rm -rf .git
+          curl -fL --retry 3 -o /tmp/honor-source.zip "$HONOR_SRC_URL"
+          echo "$HONOR_SRC_SHA256  /tmp/honor-source.zip" | sha256sum -c -
+
+          cd /tmp
+          unzip -q honor-source.zip Code_Opensource.tar.gz
+          # Only the kernel/ subtree is needed; the archive also carries
+          # unrelated userspace (vendor/, external/) trees we don't touch.
+          tar -xzf Code_Opensource.tar.gz Code_Opensource/kernel/
+          mv Code_Opensource/kernel "$GITHUB_WORKSPACE/kernel"
+          rm -f /tmp/honor-source.zip /tmp/Code_Opensource.tar.gz
+          rm -rf /tmp/Code_Opensource
+
+          cd "$GITHUB_WORKSPACE/kernel"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
           printf '#!/bin/sh\necho -n "%s"\n' "$LOCALVER" > scripts/setlocalversion
           chmod +x scripts/setlocalversion
           echo "KDIR=$PWD" >> "$GITHUB_ENV"
