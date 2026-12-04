@@ -311,11 +311,20 @@ jobs:
           author=local
           description=cfg80211 + mac80211 + rtl8188eus (monitor + injection)
           EOF
+          # FIX (Dec 4, run 4): takes an optional list of module names as
+          # args, so each can be inserted one at a time under manual
+          # control (adb shell + a separate `dmesg -w` watcher) instead of
+          # both firing back-to-back unattended at boot. No args = both,
+          # in order (kept for convenience once mac80211 alone is confirmed
+          # safe). Usage:
+          #   su -c "sh .../load.sh mac80211"   # test mac80211 alone
+          #   su -c "sh .../load.sh 8188eu"     # then 8188eu alone
+          #   su -c "sh .../load.sh"            # both, in order (default)
           cat > load.sh <<'EOF'
           #!/system/bin/sh
           MODDIR=${0%/*}
           LOG=/data/local/tmp/usbwifi.log
-          echo "=== load $(date)" >> "$LOG"
+          echo "=== load $(date) args=[$*]" >> "$LOG"
           if [ -w /sys/module/firmware_class/parameters/path ]; then
             printf '%s' "$MODDIR/firmware" > /sys/module/firmware_class/parameters/path
           fi
@@ -326,9 +335,14 @@ jobs:
           # (used by the onboard "adrastea" driver), so ours always failed
           # with "File exists". mac80211.ko/8188eu.ko are now built to match
           # that real cfg80211's symbol CRCs instead of shipping our own.
-          for m in mac80211 8188eu; do
+          if [ "$#" -gt 0 ]; then
+            set -- "$@"
+          else
+            set -- mac80211 8188eu
+          fi
+          for m in "$@"; do
             f="$MODDIR/modules/${m}.ko"
-            [ -f "$f" ] || continue
+            [ -f "$f" ] || { echo "SKIP $m (no such file)" >> "$LOG"; continue; }
             if insmod "$f" >> "$LOG" 2>&1; then
               echo "ok $m" >> "$LOG"
             else
@@ -337,12 +351,20 @@ jobs:
           done
           dmesg | tail -n 80 >> "$LOG"
           EOF
+          # FIX (Dec 4, run 4): the previous version auto-ran load.sh here
+          # at every boot. The last test caused the device to hang/reboot
+          # (hardware watchdog, no kernel panic in pstore) while loading
+          # mac80211/8188eu against the real vendor cfg80211 — cause not yet
+          # confirmed safe. Until that's verified module-by-module over an
+          # adb shell with live `dmesg -w` monitoring, do NOT auto-load
+          # anything at boot: just log that this module is present and
+          # waiting for a manual `su -c "sh .../load.sh [mac80211|8188eu]"`.
           cat > service.sh <<'EOF'
           #!/system/bin/sh
           MODDIR=${0%/*}
+          LOG=/data/local/tmp/usbwifi.log
           until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 3; done
-          sleep 5
-          sh "$MODDIR/load.sh"
+          echo "=== boot $(date): usbwifi_gki installed, auto-load DISABLED for manual testing. Run: su -c \"sh $MODDIR/load.sh [mac80211|8188eu]\"" >> "$LOG"
           EOF
           chmod 755 load.sh service.sh
           zip -r9 "$GITHUB_WORKSPACE/usbwifi-gki-module.zip" .
