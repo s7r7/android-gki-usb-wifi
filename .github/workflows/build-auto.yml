@@ -158,9 +158,10 @@ jobs:
           git clone --depth=1 https://github.com/aircrack-ng/rtl8188eus.git /tmp/rtl8188eus
           cd /tmp/rtl8188eus
           
-          # --- الإصلاح: إزالة الخيار غير المدعوم من Makefile ---
+          # --- الإصلاح: إزالة -Wno-cast-function-type و -Werror من Makefile ---
           sed -i 's/-Wno-cast-function-type//g' Makefile
-          # ----------------------------------------------------
+          sed -i 's/-Werror//g' Makefile
+          # ------------------------------------------------------------------
           
           make "${MK[@]}" KSRC="$KDIR" modules -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
             || { grep -nE "error|Error" "$GITHUB_WORKSPACE/build.log" | head -60; exit 1; }
@@ -206,8 +207,8 @@ jobs:
           cat > module.prop <<'EOF'
           id=usbwifi_gki
           name=USB Wi-Fi (RTL8188ETV) - Monitor Mode
-          version=2.1
-          versionCode=12
+          version=2.2
+          versionCode=13
           author=local
           description=cfg80211 + mac80211 + rtl8188eus (monitor + injection)
           EOF
