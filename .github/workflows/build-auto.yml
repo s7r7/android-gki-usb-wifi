@@ -193,6 +193,28 @@ jobs:
           sed -i 's/if (rx_ht != 2 || rx_ht != 1)/if (rx_ht != 2 \&\& rx_ht != 1)/g' hal/phydm/phydm_debug.c
           sed -i 's/if ((IS_FULL_SPEED_USB(Adapter)))/if (IS_FULL_SPEED_USB(Adapter))/g' hal/rtl8188e/usb/usb_halinit.c
 
+          # FIX: for LINUX_VERSION_CODE < 5.18 (our 5.10 kernel), ieee80211.h
+          # declares is_multicast_mac_addr() and is_zero_mac_addr() as
+          # "extern __inline", unlike the neighbouring is_broadcast_mac_addr()
+          # which is "static __inline". Under this clang + full LTO build,
+          # the extern-inline copies never get emitted as real symbols, so
+          # modpost reports them "undefined!" in 8188eu.ko. Match the working
+          # is_broadcast_mac_addr() pattern by making them static inline too.
+          sed -i \
+            -e 's/^extern __inline int is_multicast_mac_addr(const u8 \*addr)$/static __inline int is_multicast_mac_addr(const u8 *addr)/' \
+            -e 's/^extern __inline int is_zero_mac_addr(const u8 \*addr)$/static __inline int is_zero_mac_addr(const u8 *addr)/' \
+            include/ieee80211.h
+
+          # FIX: kernel_read()/filp_open() live in the kernel's
+          # VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver symbol
+          # namespace (added to discourage raw filesystem access from
+          # drivers). modpost refuses to link a module that uses them
+          # without declaring the import. Add the declaration next to the
+          # driver's existing MODULE_LICENSE() so the namespace is imported.
+          sed -i \
+            's/^MODULE_LICENSE("GPL");$/MODULE_LICENSE("GPL");\nMODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);/' \
+            os_dep/linux/os_intfs.c
+
           make "${MK[@]}" KSRC="$KDIR" KCFLAGS="-Wno-error" modules -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
             || { grep -nE "error|Error" "$GITHUB_WORKSPACE/build.log" | head -60; exit 1; }
 
