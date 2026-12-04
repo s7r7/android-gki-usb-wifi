@@ -136,6 +136,15 @@ jobs:
           sc --disable COMPAT_VDSO
           sc --disable TRIM_UNUSED_KSYMS
 
+          # FIX: the device config enables CONFIG_WERROR, which makes the
+          # top-level kernel Makefile inject -Werror into KBUILD_CFLAGS
+          # regardless of anything the out-of-tree driver's own Makefile
+          # does. That's why stripping "-Werror" from rtl8188eus's Makefile
+          # had no effect, and why KCFLAGS="-Wno-error" didn't override it
+          # (CONFIG_WERROR's -Werror is injected after KCFLAGS on this
+          # Kbuild version). Disable it at the source.
+          sc --disable WERROR
+
           case "$LTO" in
             full) sc --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL ;;
             thin) sc --disable LTO_NONE --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN ;;
@@ -175,7 +184,12 @@ jobs:
           cd /tmp/rtl8188eus
 
           # --- إصلاح الأخطاء البرمجية (Bugs) في الكود المصدري ---
-          find . -name 'Makefile' -exec sed -i 's/-Werror//g' {} +
+          find . \( -name 'Makefile' -o -name 'Makefile*' \) -exec sed -i 's/-Werror//g' {} +
+          # FIX: -Wno-cast-function-type is a warning name clang-12 (this
+          # toolchain) doesn't recognize at all; with CONFIG_WERROR now off
+          # this alone would just be an ignorable warning, but strip the
+          # token anyway so no "unknown warning option" noise shows up.
+          find . \( -name 'Makefile' -o -name 'Makefile*' \) -exec sed -i 's/-Wno-cast-function-type//g' {} +
           sed -i 's/if (rx_ht != 2 || rx_ht != 1)/if (rx_ht != 2 \&\& rx_ht != 1)/g' hal/phydm/phydm_debug.c
           sed -i 's/if ((IS_FULL_SPEED_USB(Adapter)))/if (IS_FULL_SPEED_USB(Adapter))/g' hal/rtl8188e/usb/usb_halinit.c
 
