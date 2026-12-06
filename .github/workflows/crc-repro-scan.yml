@@ -55,6 +55,9 @@ jobs:
               sc --set-str LOCALVERSION "" --disable MODULE_SIG_ALL --disable MODULE_SIG_FORCE \
                  --disable COMPAT_VDSO --disable TRIM_UNUSED_KSYMS --disable WERROR
             fi
+            # GKI's trim whitelist path only exists on Google's build machine;
+            # trimming only drops unused exports, it doesn't affect type CRCs.
+            sc --disable TRIM_UNUSED_KSYMS
             [ "$wifi" = y ] && sc --enable NET --enable WIRELESS --enable WLAN --enable USB \
                  --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
             make "${MK[@]}" KCFLAGS="$kc" olddefconfig >/dev/null 2>&1
