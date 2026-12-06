@@ -60,7 +60,7 @@ jobs:
             make "${MK[@]}" KCFLAGS="$kc" olddefconfig >/dev/null 2>&1
             echo "### $name  (KCFLAGS='$kc' tweaks=$tweaks wifi=$wifi)"
             scripts/diffconfig "$GITHUB_WORKSPACE/device_config.gz" .config | head -20
-            make "${MK[@]}" KCFLAGS="$kc" modules_prepare >/dev/null 2>&1 || { echo "modules_prepare failed"; return; }
+            make "${MK[@]}" KCFLAGS="$kc" modules_prepare >/tmp/mp.log 2>&1 || { echo "modules_prepare failed:"; grep -iE "error|not found|No such" /tmp/mp.log | head -15; tail -15 /tmp/mp.log; return; }
             : > /tmp/crcs.txt
             for f in $FILES; do
               make "${MK[@]}" KCFLAGS="$kc -D__GENKSYMS__" "${f%.c}.i" >/dev/null 2>&1 \
@@ -76,7 +76,5 @@ jobs:
             echo "$ok/$tot $name" | tee -a /tmp/summary.txt
           }
           : > /tmp/summary.txt
-          variant llvm_raw            ""                              n n
-          variant llvm_raw_acflag     "-D__ANDROID_COMMON_KERNEL__"   n n
           variant llvm_wifi_acflag    "-D__ANDROID_COMMON_KERNEL__"   n y
           echo "=========== SUMMARY"; sort -rn /tmp/summary.txt
