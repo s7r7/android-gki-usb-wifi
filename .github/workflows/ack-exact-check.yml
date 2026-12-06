@@ -1,0 +1,95 @@
+name: ACK exact-source check (verification only)
+
+# The running kernel's UTS_RELEASE (from /sys/kernel/kheaders.tar.xz) is
+#   5.10.236-android12-9-00006-g71f3aedc8b92-ab14427738
+# i.e. Google's own GKI release build ab/14427738 from AOSP common commit
+# 71f3aedc8b92 — not a kernel built from Honor's published source (which
+# carries Honor-only additions; 103 headers differ from the real kheaders).
+# This workflow: (1) locates 71f3aedc8b92 in AOSP common, (2) checks its
+# headers are identical to the device's real kheaders (device/kheaders.tar.xz,
+# comment-stripped the same way gen_kheaders.sh does), (3) builds cfg80211.ko
+# from it and compares export CRCs with the vendor cfg80211.ko.
+# Verification only: nothing is packaged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        default: "71f3aedc8b92"
+      clang_ver:
+        default: "clang-r416183b"
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      COMMIT: ${{ inputs.commit }}
+      CLANG_VER: ${{ inputs.clang_ver }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            python3 kmod git curl gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu xz-utils
+
+      - name: Locate commit in AOSP common
+        run: |
+          set -e
+          mkdir -p /tmp/k && cd /tmp/k && git init -q
+          git remote add aosp https://android.googlesource.com/kernel/common
+          git fetch --filter=blob:none --no-tags -q aosp \
+            '+refs/heads/android12-5.10*:refs/remotes/aosp/android12-5.10*' \
+            '+refs/tags/android12-5.10-2025*:refs/tags/aosp/2025*' \
+            '+refs/tags/android12-5.10-2026*:refs/tags/aosp/2026*' || true
+          full=$(git rev-parse --verify "${COMMIT}^{commit}")
+          echo "FOUND $full"; git log -1 --format='%cd %s' "$full"
+          git for-each-ref --contains "$full" --format='%(refname)' | head
+          git checkout -q "$full"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+
+      - name: Compare headers with device kheaders
+        run: |
+          set -e
+          mkdir -p /tmp/kh /tmp/src/arch/arm64
+          tar -xJf "$GITHUB_WORKSPACE/device/kheaders.tar.xz" -C /tmp/kh
+          cp -r /tmp/k/include /tmp/src/
+          cp -r /tmp/k/arch/arm64/include /tmp/src/arch/arm64/
+          find /tmp/src -type f -print0 | xargs -0 -P8 -n1 perl -pi -e 'BEGIN {undef $/;}; s/\/\*((?!SPDX).)*?\*\///smg;'
+          diff -rq /tmp/kh/include /tmp/src/include | grep '^Files' > /tmp/d.txt || true
+          diff -rq /tmp/kh/arch/arm64/include /tmp/src/arch/arm64/include | grep '^Files' >> /tmp/d.txt || true
+          echo "differing header files vs device kheaders: $(wc -l < /tmp/d.txt)"
+          head -30 /tmp/d.txt
+
+      - name: Fetch clang
+        run: |
+          set -e
+          mkdir -p "$HOME/clang"
+          curl -fsSL --retry 2 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/$CLANG_VER.tar.gz" -o /tmp/c.tgz
+          tar -xzf /tmp/c.tgz -C "$HOME/clang"
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Build cfg80211 and compare with vendor
+        run: |
+          set +e; set -u
+          cd /tmp/k
+          MK=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
+              LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld HOSTAR=ar)
+          cp "$GITHUB_WORKSPACE/device_config.gz" .config
+          make "${MK[@]}" olddefconfig >/dev/null
+          scripts/config --file .config --disable WERROR --disable TRIM_UNUSED_KSYMS --module CFG80211
+          make "${MK[@]}" olddefconfig >/dev/null
+          make "${MK[@]}" modules_prepare >/tmp/mp.log 2>&1 || tail -20 /tmp/mp.log
+          make "${MK[@]}" M=net/wireless modules -j"$(nproc)" >/tmp/mw.log 2>&1 || tail -20 /tmp/mw.log
+          grep -v '^#' "$GITHUB_WORKSPACE/device/vendor_cfg80211_crcs.txt" | sort > /tmp/vendor.txt
+          llvm-nm net/wireless/cfg80211.ko | awk '/ A __crc_/ {sub("__crc_","",$3); printf "%s 0x%08x\n", $3, strtonum("0x"$1)}' | sort > /tmp/built.txt
+          echo "RESULT: cfg80211 exports matching vendor: $(comm -12 /tmp/built.txt /tmp/vendor.txt | wc -l)/$(wc -l < /tmp/vendor.txt)"
+          # Also: does this source reproduce the core CRCs the running kernel
+          # declares? cfg80211's own imports (from __versions) vs Honor's
+          # abi_gki_aarch64.xml would need a vmlinux build; instead compare
+          # this tree's android/abi_gki_aarch64.xml with Honor's copy later.
+          ls android/abi_gki_aarch64.xml && grep -o "name='module_layout'[^>]*crc='0x[0-9a-f]*'" android/abi_gki_aarch64.xml
