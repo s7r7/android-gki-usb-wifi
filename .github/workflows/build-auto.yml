@@ -55,7 +55,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
             cpio python3 dwarves kmod zip git curl lz4 zstd rsync binutils \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu unzip
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu unzip gcc-arm-linux-gnueabi
+          # Full LTO of the GKI vmlinux needs a lot of RAM; add swap headroom.
+          sudo fallocate -l 12G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 >/dev/null && sudo swapon /swapfile2 || true
+          free -h
 
       - name: Fetch kernel source (exact GKI source of the running kernel)
         run: |
@@ -105,50 +108,34 @@ jobs:
         run: |
           set -euo pipefail
           cd "$KDIR"
+          # FIX (Dec 6): build exactly like Google's build.config.common /
+          # build.config.aarch64. Without LLVM=1, arch/Kconfig's HAS_LTO_CLANG
+          # ("depends on $(success,test $(LLVM) -eq 1)") is false, so
+          # olddefconfig silently switched LTO off and CFI with it; CFI adds a
+          # field to struct module, which changed module_layout and most core
+          # CRCs. That — not the source — was the cause of every CRC mismatch.
+          # crc-repro-scan confirmed: with LLVM=1 + -D__ANDROID_COMMON_KERNEL__
+          # genksyms reproduces the running kernel's CRCs exactly (7/7).
           cat > /tmp/mk.sh <<'EOF'
-          MK=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
-              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
-              LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld HOSTAR=ar)
+          MK=(ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi- KCFLAGS=-D__ANDROID_COMMON_KERNEL__)
           EOF
           source /tmp/mk.sh
 
-          if gzip -t "$GITHUB_WORKSPACE/device_config.gz" 2>/dev/null; then
-            zcat "$GITHUB_WORKSPACE/device_config.gz" > .config
-          else
-            cp "$GITHUB_WORKSPACE/device_config.gz" .config
-          fi
-          make "${MK[@]}" olddefconfig
+          cp "$GITHUB_WORKSPACE/device_config.gz" .config
           sc() { scripts/config --file .config "$@"; }
-
-          # FIX: clear the embedded LOCALVERSION string too, so it can't
-          # duplicate/clash with the scripts/setlocalversion override above.
-          sc --set-str LOCALVERSION ""
-
-          sc --disable MODULE_SIG_ALL
-          sc --disable MODULE_SIG_FORCE
-          sc --disable COMPAT_VDSO
-          sc --disable TRIM_UNUSED_KSYMS
-
-          # FIX: the device config enables CONFIG_WERROR, which makes the
-          # top-level kernel Makefile inject -Werror into KBUILD_CFLAGS
-          # regardless of anything the out-of-tree driver's own Makefile
-          # does. That's why stripping "-Werror" from rtl8188eus's Makefile
-          # had no effect, and why KCFLAGS="-Wno-error" didn't override it
-          # (CONFIG_WERROR's -Werror is injected after KCFLAGS on this
-          # Kbuild version). Disable it at the source.
-          sc --disable WERROR
-
-          case "$LTO" in
-            full) sc --disable LTO_NONE --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL ;;
-            thin) sc --disable LTO_NONE --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN ;;
-            none) sc --enable LTO_NONE --disable LTO_CLANG_FULL --disable LTO_CLANG_THIN ;;
-          esac
-          if [ "$CFI" = "y" ]; then sc --enable CFI_CLANG; else sc --disable CFI_CLANG; fi
-
-          sc --enable NET --enable WIRELESS --enable WLAN --enable USB \
-             --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
-
+          # Only what's needed: GKI's trim whitelist path exists only on
+          # Google's build machine (trimming doesn't change type CRCs), and
+          # WERROR would break the out-of-tree driver. Everything else —
+          # LTO, CFI, COMPAT_VDSO — stays exactly as on the device.
+          sc --disable TRIM_UNUSED_KSYMS --disable WERROR
+          sc --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
           make "${MK[@]}" olddefconfig
+          echo "== config differences vs. the device:"
+          scripts/diffconfig "$GITHUB_WORKSPACE/device_config.gz" .config
+          if scripts/diffconfig "$GITHUB_WORKSPACE/device_config.gz" .config | grep -E "^-(LTO|CFI)|LTO_NONE n -> y"; then
+            echo "::error::LTO/CFI got dropped — CRCs would not match the device"; exit 1
+          fi
           make "${MK[@]}" modules_prepare
 
           REL=$(make "${MK[@]}" -s kernelrelease)
@@ -208,7 +195,7 @@ jobs:
             's/^MODULE_LICENSE("GPL");$/MODULE_LICENSE("GPL");\nMODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);/' \
             os_dep/linux/os_intfs.c
 
-          make "${MK[@]}" KSRC="$KDIR" KCFLAGS="-Wno-error" modules -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
+          make "${MK[@]}" KSRC="$KDIR" KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-error" modules -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
             || { grep -nE "error|Error" "$GITHUB_WORKSPACE/build.log" | head -60; exit 1; }
 
           find . -name "8188eu.ko" -o -name "rtl8188eu.ko" | tee /tmp/ko_path.txt
