@@ -27,7 +27,7 @@ on:
         default: "160"
       max_variants:
         description: "Max distinct source variants to build"
-        default: "10"
+        default: "8"
       clang_ver:
         description: "AOSP clang directory"
         default: "clang-r416183b"
@@ -114,7 +114,8 @@ jobs:
 
       - name: Build cfg80211 per variant and compare CRCs
         run: |
-          set -uo pipefail
+          set +e          # one failed variant must not abort the whole scan
+          set -u
           cd /tmp/k
           grep -v '^#' "$GITHUB_WORKSPACE/device/vendor_cfg80211_crcs.txt" | sort > /tmp/vendor.txt
           total=$(wc -l < /tmp/vendor.txt)
@@ -123,7 +124,11 @@ jobs:
               LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld HOSTAR=ar)
           best=0; bestref=""
           : > /tmp/summary.txt
-          head -n "$MAXV" /tmp/candidates.txt | while read -r ref key; do
+          # Qualcomm KERNEL.PLATFORM trees first (the vendor module was built
+          # the Qualcomm way, "-gki" localversion), then the rest.
+          { grep 'KERNEL.PLATFORM' /tmp/candidates.txt; grep -v 'KERNEL.PLATFORM' /tmp/candidates.txt; } \
+            | head -n "$MAXV" > /tmp/order.txt
+          while read -r ref key <&3; do
             echo "::group::$ref"
             git reset -q --hard && git clean -qfdx
             git checkout -q --force "${ref}^{commit}" || { echo "checkout failed"; echo "::endgroup::"; continue; }
@@ -140,13 +145,14 @@ jobs:
               match=$(comm -12 /tmp/built.txt /tmp/vendor.txt | wc -l)
               echo "5.10.$sub  match=$match/$total  $ref"
               echo "$match/$total 5.10.$sub $ref" >> /tmp/summary.txt
-              join -a1 -e MISSING -o 0,1.2,2.2 /tmp/vendor.txt /tmp/built.txt | awk '$2!=$3' | head -15
+              join -a1 -e MISSING -o 0,1.2,2.2 /tmp/vendor.txt /tmp/built.txt | awk '$2!=$3' > /tmp/diff.txt || true
+              head -15 /tmp/diff.txt
             else
               echo "build failed"; tail -20 /tmp/mp.log /tmp/mw.log
               echo "BUILD-FAILED 5.10.$sub $ref" >> /tmp/summary.txt
             fi
             echo "::endgroup::"
-          done
+          done 3< /tmp/order.txt </dev/null
           echo "================ SUMMARY (best first) ================"
           sort -t/ -k1,1nr /tmp/summary.txt
           if grep -q "^$total/$total " /tmp/summary.txt; then
