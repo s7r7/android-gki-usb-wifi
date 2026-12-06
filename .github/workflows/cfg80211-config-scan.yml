@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "CodeLinaro msm-5.10 tag to build"
+        description: "CodeLinaro msm-5.10 tag to build, or 'honor' for Honor's published 5.10.236 source"
         default: "KERNEL.PLATFORM.1.0.r1-15100-kernel.0"
       clangs:
         description: "Space-separated clang versions to try"
@@ -39,7 +39,15 @@ jobs:
       - name: Fetch source + clangs
         run: |
           set -e
-          git clone -q --depth 1 --branch "$REF" https://git.codelinaro.org/clo/la/kernel/msm-5.10.git /tmp/k
+          if [ "$REF" = honor ]; then
+            curl -fsSL --retry 3 -o /tmp/h.zip \
+              https://github.com/s7r7/android-gki-usb-wifi/releases/download/honor-kernel-source/BRP-NX1_NX1M_NX3_MagicOS10.0_Opensource.zip
+            cd /tmp && unzip -q h.zip Code_Opensource.tar.gz && tar -xzf Code_Opensource.tar.gz Code_Opensource/kernel/
+            mv /tmp/Code_Opensource/kernel /tmp/k && rm -f /tmp/h.zip /tmp/Code_Opensource.tar.gz
+            cd /tmp/k && git init -q && git add -A >/dev/null && git -c user.name=x -c user.email=x@x commit -qm src
+          else
+            git clone -q --depth 1 --branch "$REF" https://git.codelinaro.org/clo/la/kernel/msm-5.10.git /tmp/k
+          fi
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' /tmp/k/Makefile
           set +e
           for cv in $CLANGS; do
@@ -92,6 +100,7 @@ jobs:
               onlyb=$(comm -23 <(cut -d' ' -f1 /tmp/b-$name.txt) <(cut -d' ' -f1 /tmp/vendor.txt) | tr '\n' ' ')
               onlyv=$(comm -13 <(cut -d' ' -f1 /tmp/b-$name.txt) <(cut -d' ' -f1 /tmp/vendor.txt) | tr '\n' ' ')
               echo "$m/$total $name" | tee -a /tmp/summary.txt
+              echo "   matching: $(comm -12 /tmp/b-$name.txt /tmp/vendor.txt | cut -d' ' -f1 | tr '\n' ' ')"
               echo "   exported only by ours: ${onlyb:-none}"
               echo "   exported only by vendor: ${onlyv:-none}"
             else
