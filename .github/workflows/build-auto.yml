@@ -205,12 +205,15 @@ jobs:
           #  - kernel_read(): only used by readFile() for optional on-disk
           #    PHY parameter files; without it the driver uses its built-in
           #    tables
-          #  - proc_get_parent_data(): only used by the driver's /proc debug
-          #    entries; turn CONFIG_PROC_DEBUG off
+          #  - proc_get_parent_data(): used by the driver's /proc entries;
+          #    define it via PDE_DATA() of the parent dentry (exported, same
+          #    result). Turning CONFIG_PROC_DEBUG off instead breaks the
+          #    build (rtw_cmd.c uses a PROC_DEBUG-only helper).
           sed -i '/^void rtw_yield_os(void)/,/^}/ s/^\tyield();$/\tschedule();/' os_dep/osdep_service.c
           sed -i 's/^\t\trlen = kernel_read(fp, buf + sum, len - sum, &fp->f_pos);$/\t\trlen = -EINVAL; \/* kernel_read() is not exported by this GKI kernel *\//' os_dep/osdep_service.c
-          sed -i 's/^#define CONFIG_PROC_DEBUG$/\/* #undef CONFIG_PROC_DEBUG -- proc_get_parent_data() is not exported by GKI *\//' include/autoconf.h
-          if grep -rnwE "yield|kernel_read|proc_get_parent_data" os_dep/osdep_service.c include/autoconf.h | grep -v "^.*:.*/\*"; then
+          sed -i 's|^#define RTW_PROC_NAME DRV_NAME$|&\n/* GKI does not export proc_get_parent_data(); equivalent via the parent dentry. */\n#define proc_get_parent_data(inode) PDE_DATA(d_inode(file->f_path.dentry->d_parent))|' os_dep/linux/rtw_proc.c
+          if grep -rnwE "yield|kernel_read" os_dep/osdep_service.c | grep -v "^.*:.*/\*" \
+             || ! grep -q "^#define proc_get_parent_data(inode) PDE_DATA(d_inode" os_dep/linux/rtw_proc.c; then
             echo "::error::GKI-unexported symbol fix did not apply"; exit 1
           fi
 
