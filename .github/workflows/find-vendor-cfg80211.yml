@@ -1,23 +1,33 @@
 name: Find vendor cfg80211 source (verification only)
 
 # The device's /vendor_dlkm/lib/modules/cfg80211.ko reports
-#   vermagic=5.10.160-gki-gabfb46849bb3, scmversion=gabfb46849bb3
-# i.e. it was built from git commit abfb46849bb3 of some 5.10.160 tree —
-# NOT from Honor's published kernel source (5.10.236), which is why
-# mac80211/8188eu built from Honor's source don't truly match it.
+#   vermagic=5.10.160-gki-gabfb46849bb3, scmversion=gabfb46849bb3, intree=Y
+# i.e. it was built in-tree from commit abfb46849bb3 of some 5.10.160 tree,
+# NOT from Honor's published kernel source (5.10.236). Run 1 showed that
+# exact commit is not public (not in AOSP common nor CodeLinaro msm-5.10
+# heads).
 #
-# This workflow only LOOKS for that commit in public trees and, if found,
-# builds cfg80211.ko from it and compares every exported symbol CRC with
-# the real vendor module's (device/vendor_cfg80211_crcs.txt). A full match
-# would prove the source is ABI-identical, so mac80211/8188eu could later
-# be built against it honestly, with no CRC forcing. Nothing is packaged.
+# What actually matters for ABI compatibility is net/wireless + the headers
+# it uses, which rarely change between nearby releases. So: collect every
+# public AOSP / CodeLinaro tag sitting at SUBLEVEL 160, dedupe them by the
+# git tree hashes of the relevant directories, build cfg80211.ko from each
+# distinct variant and compare every exported-symbol CRC with the real
+# vendor module (device/vendor_cfg80211_crcs.txt). A 129/129 match proves
+# an ABI-identical source, so mac80211/8188eu could later be built against
+# it honestly, with no CRC forcing. Verification only: nothing is packaged.
 
 on:
   workflow_dispatch:
     inputs:
       commit:
-        description: "Commit to look for"
+        description: "Exact commit to look for first"
         default: "abfb46849bb3"
+      sublevel:
+        description: "5.10.N sublevel the vendor module was built on"
+        default: "160"
+      max_variants:
+        description: "Max distinct source variants to build"
+        default: "10"
       clang_ver:
         description: "AOSP clang directory"
         default: "clang-r416183b"
@@ -25,9 +35,11 @@ on:
 jobs:
   find:
     runs-on: ubuntu-22.04
-    timeout-minutes: 240
+    timeout-minutes: 330
     env:
       COMMIT: ${{ inputs.commit }}
+      SUB: ${{ inputs.sublevel }}
+      MAXV: ${{ inputs.max_variants }}
       CLANG_VER: ${{ inputs.clang_ver }}
     steps:
       - name: Checkout
@@ -39,89 +51,106 @@ jobs:
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
             python3 kmod git curl gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Search public trees for the commit
+      - name: Fetch AOSP + CodeLinaro history (heads and tags, no blobs)
         run: |
           set -uo pipefail
           mkdir -p /tmp/k && cd /tmp/k && git init -q
-          FOUND=""
-          try() {
-            name="$1"; url="$2"; shift 2
-            echo "::group::$name ($url)"
-            git remote add "$name" "$url" 2>/dev/null || true
-            for spec in "$@"; do
-              timeout 3000 git fetch --filter=blob:none --no-tags -q "$name" "$spec" \
-                || echo "fetch of $spec failed/timed out"
-            done
-            echo "::endgroup::"
-            if full=$(git rev-parse --verify --quiet "${COMMIT}^{commit}"); then
-              echo "FOUND $full in $name"
-              FOUND="$name"
-              echo "SRC_REMOTE=$name" >> "$GITHUB_ENV"
-              echo "SRC_COMMIT=$full" >> "$GITHUB_ENV"
-              return 0
-            fi
-            echo "not in $name"
-            return 1
-          }
-          try aosp https://android.googlesource.com/kernel/common \
-              '+refs/heads/android12-5.10*:refs/remotes/aosp/android12-5.10*' \
-              '+refs/tags/android12-5.10-2022*:refs/tags/aosp-2022*' \
-              '+refs/tags/android12-5.10-2023*:refs/tags/aosp-2023*' \
-          || try clo https://git.codelinaro.org/clo/la/kernel/msm-5.10.git \
-              '+refs/heads/*:refs/remotes/clo/*' \
-          || true
+          git remote add aosp https://android.googlesource.com/kernel/common
+          git remote add clo  https://git.codelinaro.org/clo/la/kernel/msm-5.10.git
+          timeout 5400 git fetch --filter=blob:none --no-tags -q aosp \
+            '+refs/heads/android12-5.10*:refs/remotes/aosp/android12-5.10*' \
+            '+refs/tags/android12-5.10*:refs/tags/aosp/android12-5.10*' || echo "aosp fetch incomplete"
+          timeout 5400 git fetch --filter=blob:none --no-tags -q clo \
+            '+refs/heads/*:refs/remotes/clo/*' \
+            '+refs/tags/*:refs/tags/clo/*' || echo "clo fetch incomplete"
+          echo "refs: $(git for-each-ref | wc -l)"
 
-          if [ -n "${SRC_COMMIT:-}" ] || git rev-parse --verify --quiet "${COMMIT}^{commit}" >/dev/null; then
-            git log -1 --format='commit %H%nauthor %an%ndate %cd%n%n%s' "${COMMIT}"
-            echo "branches containing it:"
-            git branch -r --contains "${COMMIT}" | head -20
+      - name: Look for the exact commit, then list SUBLEVEL candidates
+        run: |
+          set -uo pipefail
+          cd /tmp/k
+          if git rev-parse --verify --quiet "${COMMIT}^{commit}" >/dev/null; then
+            echo "EXACT COMMIT FOUND: $(git rev-parse "${COMMIT}^{commit}")"
+            git log -1 --format='%H %cd %s' "${COMMIT}"
+            git for-each-ref --contains "${COMMIT}" --format='%(refname)' | head -20
+            echo "${COMMIT} exact" > /tmp/candidates.txt
           else
-            echo "::warning::commit ${COMMIT} not found in AOSP common or CodeLinaro msm-5.10"
+            echo "exact commit ${COMMIT} not public; scanning 5.10.${SUB} trees"
+            : > /tmp/candidates.txt
           fi
 
+          L=$(git log --all --format=%H --grep="^Linux 5\.10\.${SUB}\$" | head -1)
+          N=$(git log --all --format=%H --grep="^Linux 5\.10\.$((SUB+1))\$" | head -1)
+          echo "upstream Linux 5.10.${SUB} = $L ; 5.10.$((SUB+1)) = $N"
+          [ -n "$L" ] || { echo "::error::could not find upstream 5.10.${SUB} commit"; exit 1; }
+
+          args=(--contains "$L"); [ -n "$N" ] && args+=(--no-contains "$N")
+          git for-each-ref "${args[@]}" --format='%(refname)' refs/tags refs/remotes > /tmp/refs.txt
+          echo "refs sitting at 5.10.${SUB}: $(wc -l < /tmp/refs.txt)"
+
+          # Dedupe by the trees that decide cfg80211's exported ABI.
+          declare -A seen
+          while read -r ref; do
+            key=$(for p in net/wireless include/net include/linux include/uapi/linux; do
+                    git rev-parse --quiet "${ref}^{commit}:${p}" 2>/dev/null; done | sha1sum | cut -c1-12)
+            [ -n "${seen[$key]:-}" ] && continue
+            seen[$key]=1
+            echo "$ref $key" >> /tmp/candidates.txt
+          done < /tmp/refs.txt
+          echo "distinct source variants: $(wc -l < /tmp/candidates.txt)"
+          cat /tmp/candidates.txt | head -50
+
       - name: Fetch clang
-        if: env.SRC_COMMIT != ''
         run: |
           set -euo pipefail
-          CV="$CLANG_VER"
           mkdir -p "$HOME/clang"
           curl -fsSL --retry 2 \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/$CV.tar.gz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/$CLANG_VER.tar.gz" \
             -o /tmp/clang.tgz || curl -fsSL --retry 2 \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/$CV.tar.gz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/$CLANG_VER.tar.gz" \
             -o /tmp/clang.tgz
           tar -xzf /tmp/clang.tgz -C "$HOME/clang"
           echo "$HOME/clang/bin" >> "$GITHUB_PATH"
 
-      - name: Build cfg80211 from that commit and compare CRCs
-        if: env.SRC_COMMIT != ''
+      - name: Build cfg80211 per variant and compare CRCs
         run: |
-          set -euo pipefail
+          set -uo pipefail
           cd /tmp/k
-          git checkout -q "$SRC_COMMIT"
-          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+          grep -v '^#' "$GITHUB_WORKSPACE/device/vendor_cfg80211_crcs.txt" | sort > /tmp/vendor.txt
+          total=$(wc -l < /tmp/vendor.txt)
           MK=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
               LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld HOSTAR=ar)
-          cp "$GITHUB_WORKSPACE/device_config.gz" .config
-          sc() { scripts/config --file .config "$@"; }
-          make "${MK[@]}" olddefconfig
-          sc --disable WERROR --disable TRIM_UNUSED_KSYMS
-          sc --enable NET --enable WIRELESS --module CFG80211 --enable CFG80211_WEXT
-          make "${MK[@]}" olddefconfig
-          make "${MK[@]}" modules_prepare
-          make "${MK[@]}" M=net/wireless modules -j"$(nproc)" 2>&1 | tail -n 30
-
-          llvm-nm net/wireless/cfg80211.ko | awk '/ A __crc_/ {sub("__crc_","",$3); printf "%s 0x%08x\n", $3, strtonum("0x"$1)}' \
-            | sort > /tmp/built.txt
-          grep -v '^#' "$GITHUB_WORKSPACE/device/vendor_cfg80211_crcs.txt" | sort > /tmp/vendor.txt
-          total=$(wc -l < /tmp/vendor.txt)
-          match=$(comm -12 /tmp/built.txt /tmp/vendor.txt | wc -l)
-          echo "== exported symbols: vendor=$total built=$(wc -l < /tmp/built.txt) identical-CRC=$match"
-          echo "== differing / missing (first 40):"
-          join -a1 -e MISSING -o 0,1.2,2.2 /tmp/vendor.txt /tmp/built.txt | awk '$2!=$3' | head -40
-          if [ "$match" = "$total" ]; then
-            echo "RESULT: FULL MATCH — this source is ABI-identical to the vendor cfg80211.ko"
+          best=0; bestref=""
+          : > /tmp/summary.txt
+          head -n "$MAXV" /tmp/candidates.txt | while read -r ref key; do
+            echo "::group::$ref"
+            git reset -q --hard && git clean -qfdx
+            git checkout -q --force "${ref}^{commit}" || { echo "checkout failed"; echo "::endgroup::"; continue; }
+            sub=$(sed -n 's/^SUBLEVEL = //p' Makefile)
+            cp "$GITHUB_WORKSPACE/device_config.gz" .config
+            sc() { scripts/config --file .config "$@"; }
+            make "${MK[@]}" olddefconfig >/dev/null
+            sc --disable WERROR --disable TRIM_UNUSED_KSYMS
+            sc --enable NET --enable WIRELESS --module CFG80211 --enable CFG80211_WEXT
+            make "${MK[@]}" olddefconfig >/dev/null
+            if make "${MK[@]}" modules_prepare >/tmp/mp.log 2>&1 \
+               && make "${MK[@]}" M=net/wireless modules -j"$(nproc)" >/tmp/mw.log 2>&1; then
+              llvm-nm net/wireless/cfg80211.ko | awk '/ A __crc_/ {sub("__crc_","",$3); printf "%s 0x%08x\n", $3, strtonum("0x"$1)}' | sort > /tmp/built.txt
+              match=$(comm -12 /tmp/built.txt /tmp/vendor.txt | wc -l)
+              echo "5.10.$sub  match=$match/$total  $ref"
+              echo "$match/$total 5.10.$sub $ref" >> /tmp/summary.txt
+              join -a1 -e MISSING -o 0,1.2,2.2 /tmp/vendor.txt /tmp/built.txt | awk '$2!=$3' | head -15
+            else
+              echo "build failed"; tail -20 /tmp/mp.log /tmp/mw.log
+              echo "BUILD-FAILED 5.10.$sub $ref" >> /tmp/summary.txt
+            fi
+            echo "::endgroup::"
+          done
+          echo "================ SUMMARY (best first) ================"
+          sort -t/ -k1,1nr /tmp/summary.txt
+          if grep -q "^$total/$total " /tmp/summary.txt; then
+            echo "RESULT: FULL MATCH FOUND"
           else
-            echo "RESULT: partial match ($match/$total)"
+            echo "RESULT: no full match"
           fi
