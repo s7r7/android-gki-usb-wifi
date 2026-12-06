@@ -25,12 +25,13 @@ jobs:
         run: |
           set -e
           sudo apt-get update -q
-          sudo apt-get install -y -q build-essential bc bison flex libssl-dev libelf-dev python3 gcc-aarch64-linux-gnu
+          sudo apt-get install -y -q build-essential bc bison flex libssl-dev libelf-dev python3 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
           git init -q /tmp/k && cd /tmp/k
           git fetch -q --depth 1 https://android.googlesource.com/kernel/common "refs/tags/$TAG" && git checkout -q FETCH_HEAD
           mkdir -p "$HOME/clang"
           curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz" | tar -xz -C "$HOME/clang"
           echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          echo "== HAS_LTO_CLANG:"; grep -n -A8 "^config HAS_LTO_CLANG" arch/Kconfig
           echo "== build.config files:"; ls build.config* 2>/dev/null | head
           echo "== KCFLAGS / flags in build.config*:"; grep -hE "KCFLAGS|KBUILD|LLVM|CROSS_COMPILE|MAKE_GOALS|DEFCONFIG" build.config.common build.config.gki build.config.aarch64 build.config.gki.aarch64 2>/dev/null
 
@@ -38,13 +39,12 @@ jobs:
         run: |
           set +e; set -u
           cd /tmp/k
-          MK=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
-              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
-              LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld HOSTAR=ar)
+          # Mirror build.config.common/aarch64: LLVM=1 LLVM_IAS=1, compat vdso cross compiler.
+          MK=(ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
           XML=android/abi_gki_aarch64.xml
           SYMS="module_layout proc_mkdir_data napi_schedule_prep usb_alloc_urb init_net param_ops_int wake_up_process"
           FILES="kernel/module.c fs/proc/generic.c net/core/dev.c drivers/usb/core/urb.c net/core/net_namespace.c kernel/params.c kernel/sched/core.c"
-          want() { grep -o "name='$1'[^>]*crc='0x[0-9a-f]*'" $XML | grep -o "0x[0-9a-f]*$" | head -1; }
+          want() { grep -o "name='$1'[^>]*crc='0x[0-9a-f]*'" $XML | grep -o "0x[0-9a-f]*" | head -1; }
 
           variant() {  # name, kcflags, tweaks(y/n), wifi(y/n)
             name=$1; kc=$2; tweaks=$3; wifi=$4
@@ -76,10 +76,7 @@ jobs:
             echo "$ok/$tot $name" | tee -a /tmp/summary.txt
           }
           : > /tmp/summary.txt
-          variant raw                 ""                              n n
-          variant raw_acflag          "-D__ANDROID_COMMON_KERNEL__"   n n
-          variant raw_wifi            ""                              n y
-          variant tweaks_wifi         ""                              y y
-          variant tweaks_wifi_acflag  "-D__ANDROID_COMMON_KERNEL__"   y y
-          variant raw_wifi_acflag     "-D__ANDROID_COMMON_KERNEL__"   n y
+          variant llvm_raw            ""                              n n
+          variant llvm_raw_acflag     "-D__ANDROID_COMMON_KERNEL__"   n n
+          variant llvm_wifi_acflag    "-D__ANDROID_COMMON_KERNEL__"   n y
           echo "=========== SUMMARY"; sort -rn /tmp/summary.txt
