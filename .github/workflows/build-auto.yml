@@ -129,7 +129,10 @@ jobs:
           # WERROR would break the out-of-tree driver. Everything else —
           # LTO, CFI, COMPAT_VDSO — stays exactly as on the device.
           sc --disable TRIM_UNUSED_KSYMS --disable WERROR
-          sc --module CFG80211 --module MAC80211 --enable CFG80211_WEXT
+          # No CFG80211_WEXT: it adds fields to struct wireless_dev, which the
+          # GKI kernel (built without it) sees in wireless_send_event's CRC.
+          # Monitor mode / injection use nl80211, not wireless extensions.
+          sc --module CFG80211 --module MAC80211 --disable CFG80211_WEXT
           make "${MK[@]}" olddefconfig
           echo "== config differences vs. the device:"
           scripts/diffconfig "$GITHUB_WORKSPACE/device_config.gz" .config
