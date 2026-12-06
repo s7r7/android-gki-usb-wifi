@@ -1,0 +1,105 @@
+name: cfg80211 config scan (verification only)
+
+# find-vendor-cfg80211 showed all 8 public 5.10.160 source variants
+# (AOSP + Qualcomm KERNEL.PLATFORM) reproduce exactly the same 29/129 of
+# the vendor cfg80211.ko's export CRCs. Identical results across every
+# source => the cfg80211 code matches; the remaining 100 differences come
+# from the build CONFIG (struct layouts seen by genksyms). This builds
+# cfg80211.ko from one Qualcomm 5.10.160 tree under several candidate
+# configs (device config vs. gki_defconfig + Qualcomm vendor fragments,
+# CFG80211_WEXT on/off) and reports the CRC match for each.
+# Verification only: nothing is packaged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "CodeLinaro msm-5.10 tag to build"
+        default: "KERNEL.PLATFORM.1.0.r1-15100-kernel.0"
+      clang_ver:
+        default: "clang-r416183b"
+
+jobs:
+  scan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      REF: ${{ inputs.ref }}
+      CLANG_VER: ${{ inputs.clang_ver }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            python3 kmod git curl gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Fetch source + clang
+        run: |
+          set -e
+          git clone -q --depth 1 --branch "$REF" https://git.codelinaro.org/clo/la/kernel/msm-5.10.git /tmp/k
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' /tmp/k/Makefile
+          mkdir -p "$HOME/clang"
+          curl -fsSL --retry 2 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/$CLANG_VER.tar.gz" \
+            -o /tmp/clang.tgz
+          tar -xzf /tmp/clang.tgz -C "$HOME/clang"
+          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
+          echo "== vendor config fragments mentioning CFG80211/WEXT/WIRELESS:"
+          grep -rnE "CFG80211|WEXT|WIRELESS|MAC80211" /tmp/k/arch/arm64/configs/vendor/ 2>/dev/null | grep -iE "parrot|ravelin|gki|consolidate" | head -40 || true
+          ls /tmp/k/arch/arm64/configs/vendor/ | grep -iE "parrot|ravelin" || true
+
+      - name: Build under each config variant and compare
+        run: |
+          set +e; set -u
+          cd /tmp/k
+          MK=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
+              LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ HOSTLD=ld HOSTAR=ar)
+          grep -v '^#' "$GITHUB_WORKSPACE/device/vendor_cfg80211_crcs.txt" | sort > /tmp/vendor.txt
+          total=$(wc -l < /tmp/vendor.txt)
+          V=arch/arm64/configs/vendor
+          frags=$(ls $V/parrot_GKI.config $V/ravelin_GKI.config 2>/dev/null | head -1)
+          echo "vendor fragment used: ${frags:-none}"
+          sc() { scripts/config --file .config "$@"; }
+
+          variant() {   # $1 name, $2 base (dev|gki|gkivendor), $3 wext (y|n|keep)
+            name=$1; base=$2; wext=$3
+            git clean -qfdx
+            case $base in
+              dev) cp "$GITHUB_WORKSPACE/device_config.gz" .config ;;
+              gki) make "${MK[@]}" gki_defconfig >/dev/null ;;
+              gkivendor)
+                [ -n "$frags" ] || { echo "$name: no vendor fragment, skipped" | tee -a /tmp/summary.txt; return; }
+                cp arch/arm64/configs/gki_defconfig .config
+                KCONFIG_CONFIG=.config scripts/kconfig/merge_config.sh -m -r .config $frags >/dev/null ;;
+            esac
+            make "${MK[@]}" olddefconfig >/dev/null
+            sc --disable WERROR --disable TRIM_UNUSED_KSYMS --enable NET --enable WIRELESS --module CFG80211
+            case $wext in y) sc --enable CFG80211_WEXT ;; n) sc --disable CFG80211_WEXT ;; esac
+            make "${MK[@]}" olddefconfig >/dev/null
+            echo "$name: $(grep -E '^(CONFIG_CFG80211_WEXT|CONFIG_CFG80211)=' .config | tr '\n' ' ')"
+            if make "${MK[@]}" modules_prepare >/tmp/mp.log 2>&1 && \
+               make "${MK[@]}" M=net/wireless modules -j"$(nproc)" >/tmp/mw.log 2>&1; then
+              llvm-nm net/wireless/cfg80211.ko | awk '/ A __crc_/ {sub("__crc_","",$3); printf "%s 0x%08x\n", $3, strtonum("0x"$1)}' | sort > /tmp/b-$name.txt
+              m=$(comm -12 /tmp/b-$name.txt /tmp/vendor.txt | wc -l)
+              onlyb=$(comm -23 <(cut -d' ' -f1 /tmp/b-$name.txt) <(cut -d' ' -f1 /tmp/vendor.txt) | tr '\n' ' ')
+              onlyv=$(comm -13 <(cut -d' ' -f1 /tmp/b-$name.txt) <(cut -d' ' -f1 /tmp/vendor.txt) | tr '\n' ' ')
+              echo "$m/$total $name" | tee -a /tmp/summary.txt
+              echo "   exported only by ours: ${onlyb:-none}"
+              echo "   exported only by vendor: ${onlyv:-none}"
+            else
+              echo "BUILD-FAILED $name" | tee -a /tmp/summary.txt; tail -15 /tmp/mp.log /tmp/mw.log
+            fi
+          }
+          : > /tmp/summary.txt
+          variant dev_wext        dev       y
+          variant dev_nowext      dev       n
+          variant gki_default     gki       keep
+          variant gki_nowext      gki       n
+          variant gki_wext        gki       y
+          variant gkivendor       gkivendor keep
+          variant gkivendor_nowext gkivendor n
+          echo "================ SUMMARY ================"
+          sort -t/ -k1,1nr /tmp/summary.txt
