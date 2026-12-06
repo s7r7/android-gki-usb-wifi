@@ -16,8 +16,9 @@ on:
       ref:
         description: "CodeLinaro msm-5.10 tag to build"
         default: "KERNEL.PLATFORM.1.0.r1-15100-kernel.0"
-      clang_ver:
-        default: "clang-r416183b"
+      clangs:
+        description: "Space-separated clang versions to try"
+        default: "clang-r416183b clang-r450784e clang-r487747c clang-r498229b clang-r510928"
 
 jobs:
   scan:
@@ -25,7 +26,7 @@ jobs:
     timeout-minutes: 240
     env:
       REF: ${{ inputs.ref }}
-      CLANG_VER: ${{ inputs.clang_ver }}
+      CLANGS: ${{ inputs.clangs }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,24 +36,28 @@ jobs:
           sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
             python3 kmod git curl gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Fetch source + clang
+      - name: Fetch source + clangs
         run: |
           set -e
           git clone -q --depth 1 --branch "$REF" https://git.codelinaro.org/clo/la/kernel/msm-5.10.git /tmp/k
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' /tmp/k/Makefile
-          mkdir -p "$HOME/clang"
-          curl -fsSL --retry 2 \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/$CLANG_VER.tar.gz" \
-            -o /tmp/clang.tgz
-          tar -xzf /tmp/clang.tgz -C "$HOME/clang"
-          echo "$HOME/clang/bin" >> "$GITHUB_PATH"
-          echo "== vendor config fragments mentioning CFG80211/WEXT/WIRELESS:"
-          grep -rnE "CFG80211|WEXT|WIRELESS|MAC80211" /tmp/k/arch/arm64/configs/vendor/ 2>/dev/null | grep -iE "parrot|ravelin|gki|consolidate" | head -40 || true
-          ls /tmp/k/arch/arm64/configs/vendor/ | grep -iE "parrot|ravelin" || true
+          set +e
+          for cv in $CLANGS; do
+            d="$HOME/clangs/$cv"; mkdir -p "$d"; ok=0
+            for br in android13-release android14-release android12-release main master; do
+              if curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$br/$cv.tar.gz" -o /tmp/c.tgz \
+                 && tar -xzf /tmp/c.tgz -C "$d"; then ok=1; echo "$cv from $br"; break; fi
+            done
+            if [ $ok = 0 ] && git clone -q --depth 1 "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_$cv" "/tmp/m-$cv"; then
+              cp -r "/tmp/m-$cv"/* "$d"/ && ok=1 && echo "$cv from LineageOS mirror"
+            fi
+            [ $ok = 1 ] && "$d/bin/clang" --version | head -1 || { echo "::warning::$cv unavailable"; rm -rf "$d"; }
+          done
 
       - name: Build under each config variant and compare
         run: |
           set +e; set -u
+          ORIGPATH="$PATH"
           cd /tmp/k
           MK=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump READELF=llvm-readelf STRIP=llvm-strip
@@ -94,12 +99,11 @@ jobs:
             fi
           }
           : > /tmp/summary.txt
-          variant dev_wext        dev       y
-          variant dev_nowext      dev       n
-          variant gki_default     gki       keep
-          variant gki_nowext      gki       n
-          variant gki_wext        gki       y
-          variant gkivendor       gkivendor keep
-          variant gkivendor_nowext gkivendor n
+          for d in "$HOME"/clangs/*/; do
+            cv=$(basename "$d"); [ -x "$d/bin/clang" ] || continue
+            export PATH="$d/bin:$ORIGPATH"
+            variant "${cv}_device"    dev       keep
+            variant "${cv}_gkivendor" gkivendor keep
+          done
           echo "================ SUMMARY ================"
           sort -t/ -k1,1nr /tmp/summary.txt
