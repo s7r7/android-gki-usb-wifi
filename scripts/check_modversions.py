@@ -8,8 +8,10 @@ Nothing is modified. Exits non-zero if any core-kernel symbol a module
 imports has a CRC different from the declared one — i.e. the module would
 be rejected by (or, worse, be ABI-incompatible with) the running kernel.
 
-Symbols not in the XML (e.g. cfg80211 -> mac80211 -> 8188eu, all built
-together in the same job) are only listed, not judged.
+Symbols not in the XML must be exported by one of the other modules
+checked together (cfg80211 -> mac80211 -> 8188eu); otherwise the kernel
+(TRIM_UNUSED_KSYMS=y, KMI list only) would refuse the module with
+"Unknown symbol", so that is reported as an error too.
 
 Usage: check_modversions.py <abi_xml_dir> <module.ko> [...]
 """
@@ -43,6 +45,23 @@ def versions(path):
                 yield sym, crc
 
 
+def exports(path):
+    """Symbol names a .ko exports (its __ksymtab_<name> symbols)."""
+    data = path.read_bytes()
+    secs = {n: (o, sz) for n, o, sz in sections(data)}
+    if ".symtab" not in secs or ".strtab" not in secs:
+        return set()
+    so, ss = secs[".symtab"]
+    to, _ = secs[".strtab"]
+    out = set()
+    for i in range(ss // 24):
+        nm = struct.unpack_from("<I", data, so + i * 24)[0]
+        name = data[to + nm:data.find(b"\0", to + nm)].decode(errors="replace")
+        if name.startswith("__ksymtab_"):
+            out.add(name[len("__ksymtab_"):])
+    return out
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -50,7 +69,10 @@ def main():
     table = {m.group(1): int(m.group(2), 16) for m in CRC_RE.finditer(xml.read_text(errors="replace"))}
     print(f"[*] {len(table)} declared core CRCs from {xml}")
     bad = 0
-    for ko in map(Path, sys.argv[2:]):
+    kos = list(map(Path, sys.argv[2:]))
+    provided = set().union(*(exports(k) for k in kos))
+    print(f"[*] {len(provided)} symbols exported by the modules themselves")
+    for ko in kos:
         ok = other = 0
         for sym, crc in versions(ko):
             if sym in table:
@@ -59,12 +81,15 @@ def main():
                 else:
                     bad += 1
                     print(f"  MISMATCH {ko.name}: {sym} built=0x{crc:08x} kernel=0x{table[sym]:08x}")
-            else:
+            elif sym in provided:
                 other += 1
+            else:
+                bad += 1
+                print(f"  UNRESOLVED {ko.name}: {sym} (not exported by the GKI kernel nor by our modules)")
         print(f"[*] {ko.name}: {ok} core CRCs match, {other} non-core symbols (built together)")
     if bad:
-        sys.exit(f"[!] {bad} core CRC mismatch(es) — module would not match the running kernel")
-    print("[*] all core CRCs match the running kernel — no patching needed")
+        sys.exit(f"[!] {bad} problem(s) — module would not load cleanly on the running kernel")
+    print("[*] all core CRCs match the running kernel and every import resolves — no patching needed")
 
 
 if __name__ == "__main__":

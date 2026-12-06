@@ -198,6 +198,22 @@ jobs:
             's/^MODULE_LICENSE("GPL");$/MODULE_LICENSE("GPL");\nMODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);/' \
             os_dep/linux/os_intfs.c
 
+          # FIX (Dec 6): this GKI kernel has TRIM_UNUSED_KSYMS=y, so it only
+          # exports its KMI symbol list. Three symbols the driver uses are
+          # not in it (earlier on-device logs: "Unknown symbol ... err -2"):
+          #  - yield(): rtw_yield_os() -> schedule() (exported, same effect)
+          #  - kernel_read(): only used by readFile() for optional on-disk
+          #    PHY parameter files; without it the driver uses its built-in
+          #    tables
+          #  - proc_get_parent_data(): only used by the driver's /proc debug
+          #    entries; turn CONFIG_PROC_DEBUG off
+          sed -i '/^void rtw_yield_os(void)/,/^}/ s/^\tyield();$/\tschedule();/' os_dep/osdep_service.c
+          sed -i 's/^\t\trlen = kernel_read(fp, buf + sum, len - sum, &fp->f_pos);$/\t\trlen = -EINVAL; \/* kernel_read() is not exported by this GKI kernel *\//' os_dep/osdep_service.c
+          sed -i 's/^#define CONFIG_PROC_DEBUG$/\/* #undef CONFIG_PROC_DEBUG -- proc_get_parent_data() is not exported by GKI *\//' include/autoconf.h
+          if grep -rnwE "yield|kernel_read|proc_get_parent_data" os_dep/osdep_service.c include/autoconf.h | grep -v "^.*:.*/\*"; then
+            echo "::error::GKI-unexported symbol fix did not apply"; exit 1
+          fi
+
           make "${MK[@]}" KSRC="$KDIR" KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-error" modules -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -n 40 \
             || { grep -nE "error|Error" "$GITHUB_WORKSPACE/build.log" | head -60; exit 1; }
 
